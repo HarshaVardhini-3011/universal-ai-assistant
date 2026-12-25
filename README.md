@@ -1,13 +1,13 @@
-# Universal AI Assistant (Phase 0 + Phase 1)
+# Universal AI Assistant (Phase 0 + Phase 1 + Phase 2)
 
-Minimal monorepo skeleton with a universal MV3 **page reader** following [AGENTS.md](AGENTS.md):
+Local-first universal website assistant built incrementally following [AGENTS.md](AGENTS.md):
 
-- `backend/` — Local Python FastAPI server with strict Pydantic v2 JSON schemas (`HealthResponse`, `EchoRequest`, `EchoResponse`, `BoundingBox`, `Heading`, `InteractiveElement`, `PageMap`), `GET /health`, and `POST /echo`.
+- `backend/` — Local Python FastAPI server with strict Pydantic v2 JSON schemas (`HealthResponse`, `EchoRequest`, `EchoResponse`, `BoundingBox`, `Heading`, `InteractiveElement`, `PageMap`, `ActionRequest`, `ActionResult`), `GET /health`, and `POST /echo`.
 - `extension/` — Chrome MV3 side panel extension and content script in TypeScript. Compiles modules with `tsc` and bundles `dist/content.js` into a self-contained classic MV3 script with `esbuild`.
-- `tests/` — `pytest` suite covering `/health`, `/echo`, CORS, and strict `PageMap` Pydantic schema validation.
-- `extension/tests/` — Lightweight `node --test` suite covering the API client, universal DOM extraction, password/OTP/payment redaction, debounced `MutationObserver`, and runtime schema guards.
+- `tests/` — `pytest` suite covering `/health`, `/echo`, CORS, `PageMap` schemas, and `ActionRequest`/`ActionResult` schemas.
+- `extension/tests/` — Lightweight `node --test` suite covering the API client, universal DOM extraction, redaction, debounced `MutationObserver`, action executor, stale-ID handling, and runtime schema guards.
 
-Phase 2 features (click/type/scroll actions, Playwright, ChromaDB, Ollama, `sentence-transformers`) are intentionally **not** started here.
+Phase 3 features (Playwright crawler, ChromaDB, Ollama/LLM planner) are intentionally **not** started here.
 
 ## Prerequisites
 
@@ -34,18 +34,22 @@ Interactive OpenAPI docs and generated JSON Schemas:
 - `http://127.0.0.1:8000/docs`
 - `http://127.0.0.1:8000/openapi.json`
 
-### Schemas & Redaction Guarantees
+### Schemas & Safety Guarantees
 
-- `GET /health` -> `HealthResponse`: `{ "status": "ok" }`
-- `POST /echo` with `EchoRequest`: `{ "message": "<1..10000 chars>" }` -> `EchoResponse`: `{ "reply": "Echo: <message>" }`
-- `PageMap` (shared strictly between `extension/src/types.ts` and `backend/app/schemas.py`, `extra="forbid"`):
-  - `url`, `title`, `captured_at`, `headings` (`h1`–`h3`, max 100), `elements` (visible interactive elements with `id` `e1..eN`, `tag`, `role`, `name`, `input_type`, `sensitive`, optional `value`, `bbox`, max 300), and `truncated`.
-  - Values from **password**, **OTP/2FA**, and **payment/card** fields are **omitted completely** (`sensitive: true`, no `value` key), and both TypeScript guards and Pydantic validators reject any sensitive element containing a value.
-  - All extracted text is treated strictly as untrusted data and rendered in the side panel via `textContent` (never `innerHTML`).
+- **Echo (Phase 0)**: `GET /health` -> `HealthResponse`, `POST /echo` -> `EchoResponse`.
+- **PageMap (Phase 1)**: `url`, `title`, `captured_at`, `headings` (`h1`–`h3`, max 100), `elements` (visible interactive elements with `id` `e1..eN`, `tag`, `role`, `name`, `input_type`, `sensitive`, optional `value`, `bbox`, max 300), and `truncated`.
+  - Values from **password**, **OTP/2FA**, and **payment/card** fields are **omitted completely** (`sensitive: true`, no `value` key).
+- **Action Engine (Phase 2)**:
+  - `ActionRequest` is a strict discriminated union on `action`: `highlight`, `scroll`, `click`, `type`, `select`, `navigate`.
+  - `ActionResult` returns `{ ok, action, target_id?, error?, page_map }` and **always** captures a fresh `PageMap` after every action (both success and failure).
+  - Stale/unknown, detached, or newly hidden element IDs are rejected safely.
+  - `type` strictly blocks password, OTP/2FA, and payment/card fields without modifying them or echoing attempted text.
+  - `navigate` allows only `http:`/`https:` schemes and blocks cross-origin URLs unless `allow_cross_origin: true` is explicitly set.
+  - All extracted text and results are treated strictly as untrusted data and rendered in the side panel via `textContent` (never `innerHTML`).
 
 CORS allows `chrome-extension://*` origins only (`allow_credentials=False`, methods `GET`, `POST`, `OPTIONS`, header `Content-Type`).
 
-## 2. Extension Build, Load & Phase 1 Usage
+## 2. Extension Build, Load & Usage (Phase 1 + Phase 2)
 
 ```powershell
 cd extension
@@ -57,11 +61,11 @@ Load (or reload after rebuilding) in Chrome:
 
 1. Open `chrome://extensions`
 2. Enable **Developer mode**
-3. Click **Load unpacked** and select the `extension/` folder (or click the **Reload** icon on the existing card)
+3. Click **Load unpacked** and select the `extension/` folder (or click **Reload** on the existing card)
 4. Open any normal `http://` or `https://` page and reload it so the content script is injected
 5. Click the **Universal AI Assistant** toolbar icon to open the side panel
-6. Click **Read page** to extract and display the page summary (title, URL, counts, headings, and interactive elements with `[redacted]` markers for sensitive fields)
-7. Expand **Raw JSON** to inspect the exact `PageMap` JSON payload
+6. Click **Read page** to extract the page summary and inspect **Raw JSON**
+7. Use **Action Runner (Debug)** to execute an action (`highlight`, `scroll`, `click`, `type`, `select`, or `navigate`) by temporary element ID (e.g. `e1`), view the updated **Page summary**, and inspect **Last ActionResult JSON**
 
 ## 3. Run Tests
 

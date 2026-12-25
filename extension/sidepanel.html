@@ -9,7 +9,7 @@
   <body>
     <header class="header">
       <h1>Universal AI Assistant</h1>
-      <p class="subtitle">Phase 1 Page Reader</p>
+      <p class="subtitle">Phase 2 Action Engine</p>
     </header>
 
     <section class="page-reader" aria-label="Page reader">
@@ -22,6 +22,81 @@
         <pre id="raw-json-output" class="raw-json-output"></pre>
       </details>
     </section>
+
+    <details class="action-runner" open>
+      <summary>Action Runner (Debug)</summary>
+      <form id="action-form" class="action-form">
+        <label class="field">
+          <span>Action</span>
+          <select id="action-select">
+            <option value="highlight">highlight</option>
+            <option value="scroll">scroll</option>
+            <option value="click">click</option>
+            <option value="type">type</option>
+            <option value="select">select</option>
+            <option value="navigate">navigate</option>
+          </select>
+        </label>
+
+        <label id="field-target-id" class="field">
+          <span>Target ID</span>
+          <input id="action-target-id" type="text" placeholder="e1" autocomplete="off" />
+        </label>
+
+        <label id="field-scroll-direction" class="field" hidden>
+          <span>Scroll direction</span>
+          <select id="action-scroll-direction">
+            <option value="">(use target ID)</option>
+            <option value="down">down</option>
+            <option value="up">up</option>
+            <option value="top">top</option>
+            <option value="bottom">bottom</option>
+          </select>
+        </label>
+
+        <label id="field-text" class="field" hidden>
+          <span>Text</span>
+          <input id="action-text" type="text" placeholder="Text to enter" autocomplete="off" />
+        </label>
+
+        <label id="field-clear" class="checkbox-field" hidden>
+          <input id="action-clear" type="checkbox" checked />
+          <span>Clear existing text first</span>
+        </label>
+
+        <label id="field-select-value" class="field" hidden>
+          <span>Option value or label</span>
+          <input id="action-select-value" type="text" placeholder="Option" autocomplete="off" />
+        </label>
+
+        <label id="field-nav-target" class="field" hidden>
+          <span>Navigate target</span>
+          <select id="action-nav-target">
+            <option value="url">url</option>
+            <option value="back">back</option>
+            <option value="forward">forward</option>
+          </select>
+        </label>
+
+        <label id="field-nav-url" class="field" hidden>
+          <span>URL</span>
+          <input id="action-nav-url" type="text" placeholder="/relative or https://..." autocomplete="off" />
+        </label>
+
+        <label id="field-allow-cross-origin" class="checkbox-field" hidden>
+          <input id="action-allow-cross-origin" type="checkbox" />
+          <span>Allow cross-origin navigation</span>
+        </label>
+
+        <button id="run-action-button" type="submit">Run action</button>
+      </form>
+
+      <p id="action-status" class="action-status" hidden></p>
+      <details id="action-result-details" class="raw-json-details" hidden>
+        <summary>Last ActionResult JSON</summary>
+        <pre id="action-result-output" class="raw-json-output"></pre>
+      </details>
+    </details>
 
     <main id="messages" class="messages" aria-live="polite" aria-label="Message history"></main>
 

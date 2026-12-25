@@ -32,18 +32,40 @@ export interface StyleLike {
 export interface OptionLike {
   text?: string | null;
   value?: string;
+  label?: string;
+  disabled?: boolean;
+  selected?: boolean;
+}
+
+export interface StyleMutableLike {
+  outline: string;
+  outlineOffset: string;
 }
 
 export interface ElementLike {
   tagName: string;
   textContent: string | null;
   parentElement: ElementLike | null;
+  isConnected?: boolean;
+  disabled?: boolean;
+  readOnly?: boolean;
+  style?: StyleMutableLike;
   getAttribute(name: string): string | null;
   hasAttribute(name: string): boolean;
   getBoundingClientRect(): RectLike;
   value?: string;
   checked?: boolean;
   selectedOptions?: ArrayLike<OptionLike>;
+  options?: ArrayLike<OptionLike>;
+  click?(): void;
+  focus?(): void;
+  scrollIntoView?(arg?: ScrollIntoViewOptions): void;
+  dispatchEvent?(event: Event): boolean;
+}
+
+export interface PageMapSnapshot {
+  pageMap: PageMap;
+  refs: Map<string, ElementLike>;
 }
 
 export interface DocumentLike {
@@ -281,7 +303,7 @@ function resolveAccessibleName(
   return "";
 }
 
-function getInputType(el: ElementLike): string | null {
+export function getInputType(el: ElementLike): string | null {
   const tag = el.tagName.toLowerCase();
   if (tag === "input") {
     const raw = el.getAttribute("type");
@@ -438,7 +460,23 @@ function extractHeadingLevel(tagName: string): 1 | 2 | 3 | null {
   }
 }
 
-export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}): PageMap {
+export function isElementVisible(
+  el: ElementLike,
+  getComputedStyleFn: (node: ElementLike) => StyleLike = defaultGetComputedStyle,
+): boolean {
+  if (el.isConnected === false) {
+    return false;
+  }
+  if (isHiddenByAncestor(el, getComputedStyleFn)) {
+    return false;
+  }
+  return toBoundingBox(el.getBoundingClientRect()) !== null;
+}
+
+export function extractPageMapWithRefs(
+  doc: DocumentLike,
+  options: ExtractOptions = {},
+): PageMapSnapshot {
   const maxHeadings = options.maxHeadings ?? MAX_HEADINGS;
   const maxElements = options.maxElements ?? MAX_ELEMENTS;
   const now = options.now ?? (() => new Date().toISOString());
@@ -454,7 +492,7 @@ export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}):
       continue;
     }
     const level = extractHeadingLevel(node.tagName);
-    if (level === null || isHiddenByAncestor(node, getComputedStyleFn)) {
+    if (level === null || node.isConnected === false || isHiddenByAncestor(node, getComputedStyleFn)) {
       continue;
     }
     const text = normalizeText(node.textContent, MAX_HEADING_LENGTH);
@@ -471,6 +509,7 @@ export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}):
   const labelMap = buildLabelMap(doc);
   const seen = new Set<ElementLike>();
   const elements: InteractiveElement[] = [];
+  const refs = new Map<string, ElementLike>();
   const candidateNodes = doc.querySelectorAll(INTERACTIVE_SELECTOR);
 
   for (let i = 0; i < candidateNodes.length; i += 1) {
@@ -480,7 +519,7 @@ export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}):
     }
     seen.add(el);
 
-    if (isHiddenByAncestor(el, getComputedStyleFn)) {
+    if (el.isConnected === false || isHiddenByAncestor(el, getComputedStyleFn)) {
       continue;
     }
 
@@ -494,6 +533,7 @@ export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}):
       break;
     }
 
+    const id = `e${elements.length + 1}`;
     const tag = el.tagName.toLowerCase().slice(0, 40);
     const inputType = getInputType(el);
     const role = inferRole(el, inputType);
@@ -501,7 +541,7 @@ export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}):
     const sensitive = isSensitiveField(el, inputType, name);
 
     const item: InteractiveElement = {
-      id: `e${elements.length + 1}`,
+      id,
       tag,
       role,
       name,
@@ -519,16 +559,24 @@ export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}):
     }
 
     elements.push(item);
+    refs.set(id, el);
   }
 
   return {
-    url: normalizeText(doc.location.href, MAX_URL_LENGTH) || "about:blank",
-    title: normalizeText(doc.title, MAX_TITLE_LENGTH),
-    captured_at: now(),
-    headings,
-    elements,
-    truncated,
+    pageMap: {
+      url: normalizeText(doc.location.href, MAX_URL_LENGTH) || "about:blank",
+      title: normalizeText(doc.title, MAX_TITLE_LENGTH),
+      captured_at: now(),
+      headings,
+      elements,
+      truncated,
+    },
+    refs,
   };
+}
+
+export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}): PageMap {
+  return extractPageMapWithRefs(doc, options).pageMap;
 }
 
 export interface ObserverLike {

@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc && esbuild src/content.ts --bundle --format=iife --target=es2022 --outfile=dist/content.js",
-    "test": "npm run build && node --test tests/api.test.mjs tests/extractor.test.mjs"
+    "test": "npm run build && node --test tests/api.test.mjs tests/extractor.test.mjs tests/executor.test.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",

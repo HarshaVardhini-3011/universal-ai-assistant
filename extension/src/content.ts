@@ -1,10 +1,18 @@
+import { executeAction } from "./executor.js";
 import {
   type ElementLike,
+  type PageMapSnapshot,
   type StyleLike,
   createDebouncedObserver,
-  extractPageMap,
+  extractPageMapWithRefs,
 } from "./extractor.js";
-import type { GetPageMapRequest, PageMap, PageMapMessageResponse } from "./types.js";
+import {
+  type ActionResult,
+  type ExecuteActionMessage,
+  type GetPageMapRequest,
+  type PageMapMessageResponse,
+  isActionRequest,
+} from "./types.js";
 
 function readComputedStyle(el: ElementLike): StyleLike {
   const style = window.getComputedStyle(el as unknown as Element);
@@ -15,18 +23,21 @@ function readComputedStyle(el: ElementLike): StyleLike {
   };
 }
 
-function capture(): PageMap {
-  return extractPageMap(document, { getComputedStyle: readComputedStyle });
+function captureSnapshot(): PageMapSnapshot {
+  return extractPageMapWithRefs(document, { getComputedStyle: readComputedStyle });
 }
 
-let cachedPageMap: PageMap = capture();
+// Keep active snapshot + refs aligned with the last map returned to the side panel
+// so background DOM mutations cannot silently renumber IDs before an action runs.
+let activeSnapshot: PageMapSnapshot = captureSnapshot();
+let snapshotDirty = false;
 
 const root = document.body ?? document.documentElement;
 if (root !== null) {
   createDebouncedObserver(
     root,
     () => {
-      cachedPageMap = capture();
+      snapshotDirty = true;
     },
     { delayMs: 250 },
   );
@@ -40,24 +51,45 @@ function isGetPageMapRequest(value: unknown): value is GetPageMapRequest {
   );
 }
 
+function isExecuteActionMessage(value: unknown): value is ExecuteActionMessage {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>)["type"] === "EXECUTE_ACTION" &&
+    isActionRequest((value as Record<string, unknown>)["request"])
+  );
+}
+
 chrome.runtime.onMessage.addListener(
   (
     message: unknown,
     _sender: chrome.runtime.MessageSender,
-    sendResponse: (response: PageMapMessageResponse) => void,
+    sendResponse: (response: PageMapMessageResponse | ActionResult) => void,
   ): boolean => {
-    if (!isGetPageMapRequest(message)) {
+    if (isGetPageMapRequest(message)) {
+      try {
+        if (message.refresh === true || snapshotDirty) {
+          activeSnapshot = captureSnapshot();
+          snapshotDirty = false;
+        }
+        sendResponse({ ok: true, page_map: activeSnapshot.pageMap });
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error);
+        sendResponse({ ok: false, error: detail });
+      }
       return false;
     }
 
-    try {
-      if (message.refresh === true) {
-        cachedPageMap = capture();
-      }
-      sendResponse({ ok: true, page_map: cachedPageMap });
-    } catch (error: unknown) {
-      const detail = error instanceof Error ? error.message : String(error);
-      sendResponse({ ok: false, error: detail });
+    if (isExecuteActionMessage(message)) {
+      const result = executeAction(message.request, activeSnapshot, document, {
+        getComputedStyle: readComputedStyle,
+        onSnapshot: (fresh) => {
+          activeSnapshot = fresh;
+          snapshotDirty = false;
+        },
+      });
+      sendResponse(result);
+      return false;
     }
 
     return false;
