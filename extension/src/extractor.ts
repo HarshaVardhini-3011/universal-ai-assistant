@@ -1,0 +1,604 @@
+import {
+  type BoundingBox,
+  type Heading,
+  type InteractiveElement,
+  type PageMap,
+  MAX_ELEMENTS,
+  MAX_HEADING_LENGTH,
+  MAX_HEADINGS,
+  MAX_NAME_LENGTH,
+  MAX_TITLE_LENGTH,
+  MAX_URL_LENGTH,
+  MAX_VALUE_LENGTH,
+} from "./types.js";
+
+/**
+ * Minimal structural DOM interfaces so extraction logic runs identically in Chrome
+ * and under node --test with lightweight mock nodes (no jsdom required).
+ */
+export interface RectLike {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface StyleLike {
+  display: string;
+  visibility: string;
+  opacity: string;
+}
+
+export interface OptionLike {
+  text?: string | null;
+  value?: string;
+}
+
+export interface ElementLike {
+  tagName: string;
+  textContent: string | null;
+  parentElement: ElementLike | null;
+  getAttribute(name: string): string | null;
+  hasAttribute(name: string): boolean;
+  getBoundingClientRect(): RectLike;
+  value?: string;
+  checked?: boolean;
+  selectedOptions?: ArrayLike<OptionLike>;
+}
+
+export interface DocumentLike {
+  title: string;
+  location: { href: string };
+  querySelectorAll(selector: string): ArrayLike<ElementLike>;
+  getElementById(id: string): ElementLike | null;
+}
+
+export interface ExtractOptions {
+  maxHeadings?: number;
+  maxElements?: number;
+  now?: () => string;
+  getComputedStyle?: (el: ElementLike) => StyleLike;
+}
+
+export const INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "option",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "slider",
+  "spinbutton",
+]);
+
+export const HEADING_SELECTOR = "h1, h2, h3";
+
+export const INTERACTIVE_SELECTOR = [
+  "a[href]",
+  "button",
+  'input:not([type="hidden"])',
+  "select",
+  "textarea",
+  "summary",
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  ...Array.from(INTERACTIVE_ROLES, (role) => `[role="${role}"]`),
+].join(", ");
+
+const SENSITIVE_AUTOCOMPLETE_TOKENS: ReadonlySet<string> = new Set([
+  "current-password",
+  "new-password",
+  "one-time-code",
+  "cc-name",
+  "cc-given-name",
+  "cc-additional-name",
+  "cc-family-name",
+  "cc-number",
+  "cc-exp",
+  "cc-exp-month",
+  "cc-exp-year",
+  "cc-csc",
+  "cc-type",
+  "transaction-amount",
+]);
+
+const SENSITIVE_KEYWORD_PATTERNS: readonly RegExp[] = [
+  // Password
+  /\b(?:password|passwd|passcode|pwd)\b/,
+  // OTP / 2FA
+  /\b(?:otp|one time|2fa|mfa|totp|verification code|security code|auth code)\b/,
+  // Payment / card
+  /\b(?:card number|credit card|debit card|cc num|cvv|cvc|csc|expiry|expiration|exp date|routing number|account number|iban|swift|bic|cardholder)\b/,
+];
+
+function normalizeText(raw: string | null | undefined, maxLen?: number): string {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (maxLen !== undefined && collapsed.length > maxLen) {
+    return collapsed.slice(0, maxLen);
+  }
+  return collapsed;
+}
+
+function normalizeForKeywordMatch(raw: string): string {
+  return raw
+    .replace(/([a-z0-9])([A-Z][a-z])/g, "$1 $2")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+    .trim();
+}
+
+function defaultGetComputedStyle(_el: ElementLike): StyleLike {
+  return { display: "block", visibility: "visible", opacity: "1" };
+}
+
+function isHiddenByAncestor(
+  el: ElementLike,
+  getComputedStyleFn: (node: ElementLike) => StyleLike,
+): boolean {
+  let current: ElementLike | null = el;
+  while (current !== null) {
+    if (current.hasAttribute("hidden")) {
+      return true;
+    }
+    const ariaHidden = current.getAttribute("aria-hidden");
+    if (ariaHidden !== null && ariaHidden.toLowerCase() === "true") {
+      return true;
+    }
+    const style = getComputedStyleFn(current);
+    if (style.display === "none" || style.visibility === "hidden") {
+      return true;
+    }
+    const opacity = Number.parseFloat(style.opacity);
+    if (Number.isFinite(opacity) && opacity <= 0) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function toBoundingBox(rect: RectLike): BoundingBox | null {
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return null;
+  }
+  return {
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  };
+}
+
+function buildLabelMap(doc: DocumentLike): Map<string, string> {
+  const labelMap = new Map<string, string>();
+  const labels = doc.querySelectorAll("label[for]");
+  for (let i = 0; i < labels.length; i += 1) {
+    const labelEl = labels[i];
+    if (labelEl === undefined) {
+      continue;
+    }
+    const targetId = labelEl.getAttribute("for");
+    if (targetId === null || targetId.length === 0) {
+      continue;
+    }
+    const text = normalizeText(labelEl.textContent, MAX_NAME_LENGTH);
+    if (text.length > 0 && !labelMap.has(targetId)) {
+      labelMap.set(targetId, text);
+    }
+  }
+  return labelMap;
+}
+
+function findWrappingLabelText(el: ElementLike): string {
+  let current: ElementLike | null = el.parentElement;
+  while (current !== null) {
+    if (current.tagName.toLowerCase() === "label") {
+      return normalizeText(current.textContent, MAX_NAME_LENGTH);
+    }
+    current = current.parentElement;
+  }
+  return "";
+}
+
+function resolveAccessibleName(
+  el: ElementLike,
+  doc: DocumentLike,
+  labelMap: Map<string, string>,
+): string {
+  const ariaLabel = normalizeText(el.getAttribute("aria-label"), MAX_NAME_LENGTH);
+  if (ariaLabel.length > 0) {
+    return ariaLabel;
+  }
+
+  const labelledBy = el.getAttribute("aria-labelledby");
+  if (labelledBy !== null && labelledBy.trim().length > 0) {
+    const parts: string[] = [];
+    for (const refId of labelledBy.trim().split(/\s+/)) {
+      const refEl = doc.getElementById(refId);
+      if (refEl !== null) {
+        const refText = normalizeText(refEl.textContent, MAX_NAME_LENGTH);
+        if (refText.length > 0) {
+          parts.push(refText);
+        }
+      }
+    }
+    const joined = normalizeText(parts.join(" "), MAX_NAME_LENGTH);
+    if (joined.length > 0) {
+      return joined;
+    }
+  }
+
+  const id = el.getAttribute("id");
+  if (id !== null && id.length > 0) {
+    const associated = labelMap.get(id);
+    if (associated !== undefined && associated.length > 0) {
+      return associated;
+    }
+  }
+
+  const wrapping = findWrappingLabelText(el);
+  if (wrapping.length > 0) {
+    return wrapping;
+  }
+
+  const tag = el.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea") {
+    const placeholder = normalizeText(el.getAttribute("placeholder"), MAX_NAME_LENGTH);
+    if (placeholder.length > 0) {
+      return placeholder;
+    }
+  }
+
+  const title = normalizeText(el.getAttribute("title"), MAX_NAME_LENGTH);
+  if (title.length > 0) {
+    return title;
+  }
+
+  if (tag !== "input" && tag !== "select" && tag !== "textarea") {
+    return normalizeText(el.textContent, MAX_NAME_LENGTH);
+  }
+
+  return "";
+}
+
+function getInputType(el: ElementLike): string | null {
+  const tag = el.tagName.toLowerCase();
+  if (tag === "input") {
+    const raw = el.getAttribute("type");
+    return raw !== null && raw.trim().length > 0 ? raw.trim().toLowerCase().slice(0, 40) : "text";
+  }
+  if (tag === "textarea") {
+    return "textarea";
+  }
+  if (tag === "select") {
+    return "select";
+  }
+  const contentEditable = el.getAttribute("contenteditable");
+  if (contentEditable === "" || contentEditable === "true") {
+    return "contenteditable";
+  }
+  return null;
+}
+
+function inferRole(el: ElementLike, inputType: string | null): string {
+  const explicitRole = el.getAttribute("role");
+  if (explicitRole !== null && explicitRole.trim().length > 0) {
+    return explicitRole.trim().toLowerCase().slice(0, 40);
+  }
+
+  const tag = el.tagName.toLowerCase();
+  if (tag === "a") {
+    return "link";
+  }
+  if (tag === "button" || tag === "summary") {
+    return "button";
+  }
+  if (tag === "select") {
+    return "combobox";
+  }
+  if (tag === "textarea") {
+    return "textbox";
+  }
+  if (tag === "input") {
+    switch (inputType) {
+      case "button":
+      case "submit":
+      case "reset":
+        return "button";
+      case "checkbox":
+        return "checkbox";
+      case "radio":
+        return "radio";
+      case "search":
+        return "searchbox";
+      case "number":
+        return "spinbutton";
+      case "range":
+        return "slider";
+      default:
+        return "textbox";
+    }
+  }
+  if (inputType === "contenteditable") {
+    return "textbox";
+  }
+  return tag.slice(0, 40);
+}
+
+/**
+ * Determine whether a form control holds password, OTP/2FA, or payment/card data.
+ * Uses only universal HTML attributes and word-boundary keyword matching.
+ */
+export function isSensitiveField(
+  el: ElementLike,
+  inputType: string | null,
+  accessibleName: string,
+): boolean {
+  if (inputType === "password") {
+    return true;
+  }
+
+  const autocomplete = el.getAttribute("autocomplete");
+  if (autocomplete !== null && autocomplete.trim().length > 0) {
+    for (const token of autocomplete.toLowerCase().split(/\s+/)) {
+      if (SENSITIVE_AUTOCOMPLETE_TOKENS.has(token)) {
+        return true;
+      }
+    }
+  }
+
+  const candidates = [
+    el.getAttribute("name"),
+    el.getAttribute("id"),
+    el.getAttribute("aria-label"),
+    el.getAttribute("placeholder"),
+    el.getAttribute("title"),
+    accessibleName,
+  ];
+
+  for (const candidate of candidates) {
+    if (candidate === null || candidate.trim().length === 0) {
+      continue;
+    }
+    const normalized = normalizeForKeywordMatch(candidate);
+    if (SENSITIVE_KEYWORD_PATTERNS.some((pattern) => pattern.test(normalized))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function readSafeValue(el: ElementLike, inputType: string | null): string | undefined {
+  const tag = el.tagName.toLowerCase();
+
+  if (tag === "input") {
+    if (inputType === "checkbox" || inputType === "radio") {
+      if (typeof el.checked === "boolean") {
+        return el.checked ? "checked" : "unchecked";
+      }
+      return el.hasAttribute("checked") ? "checked" : "unchecked";
+    }
+    if (inputType === "button" || inputType === "submit" || inputType === "reset") {
+      return undefined;
+    }
+    const raw = typeof el.value === "string" ? el.value : el.getAttribute("value");
+    const text = normalizeText(raw, MAX_VALUE_LENGTH);
+    return text.length > 0 ? text : undefined;
+  }
+
+  if (tag === "textarea") {
+    const raw = typeof el.value === "string" ? el.value : el.textContent;
+    const text = normalizeText(raw, MAX_VALUE_LENGTH);
+    return text.length > 0 ? text : undefined;
+  }
+
+  if (tag === "select") {
+    if (el.selectedOptions !== undefined && el.selectedOptions.length > 0) {
+      const option = el.selectedOptions[0];
+      const text = normalizeText(option?.text ?? option?.value, MAX_VALUE_LENGTH);
+      return text.length > 0 ? text : undefined;
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+function extractHeadingLevel(tagName: string): 1 | 2 | 3 | null {
+  switch (tagName.toLowerCase()) {
+    case "h1":
+      return 1;
+    case "h2":
+      return 2;
+    case "h3":
+      return 3;
+    default:
+      return null;
+  }
+}
+
+export function extractPageMap(doc: DocumentLike, options: ExtractOptions = {}): PageMap {
+  const maxHeadings = options.maxHeadings ?? MAX_HEADINGS;
+  const maxElements = options.maxElements ?? MAX_ELEMENTS;
+  const now = options.now ?? (() => new Date().toISOString());
+  const getComputedStyleFn = options.getComputedStyle ?? defaultGetComputedStyle;
+
+  let truncated = false;
+
+  const headings: Heading[] = [];
+  const headingNodes = doc.querySelectorAll(HEADING_SELECTOR);
+  for (let i = 0; i < headingNodes.length; i += 1) {
+    const node = headingNodes[i];
+    if (node === undefined) {
+      continue;
+    }
+    const level = extractHeadingLevel(node.tagName);
+    if (level === null || isHiddenByAncestor(node, getComputedStyleFn)) {
+      continue;
+    }
+    const text = normalizeText(node.textContent, MAX_HEADING_LENGTH);
+    if (text.length === 0) {
+      continue;
+    }
+    if (headings.length >= maxHeadings) {
+      truncated = true;
+      break;
+    }
+    headings.push({ level, text });
+  }
+
+  const labelMap = buildLabelMap(doc);
+  const seen = new Set<ElementLike>();
+  const elements: InteractiveElement[] = [];
+  const candidateNodes = doc.querySelectorAll(INTERACTIVE_SELECTOR);
+
+  for (let i = 0; i < candidateNodes.length; i += 1) {
+    const el = candidateNodes[i];
+    if (el === undefined || seen.has(el)) {
+      continue;
+    }
+    seen.add(el);
+
+    if (isHiddenByAncestor(el, getComputedStyleFn)) {
+      continue;
+    }
+
+    const bbox = toBoundingBox(el.getBoundingClientRect());
+    if (bbox === null) {
+      continue;
+    }
+
+    if (elements.length >= maxElements) {
+      truncated = true;
+      break;
+    }
+
+    const tag = el.tagName.toLowerCase().slice(0, 40);
+    const inputType = getInputType(el);
+    const role = inferRole(el, inputType);
+    const name = resolveAccessibleName(el, doc, labelMap);
+    const sensitive = isSensitiveField(el, inputType, name);
+
+    const item: InteractiveElement = {
+      id: `e${elements.length + 1}`,
+      tag,
+      role,
+      name,
+      input_type: inputType,
+      sensitive,
+      bbox,
+    };
+
+    // Never populate `value` on password, OTP, or payment/card fields.
+    if (!sensitive) {
+      const safeValue = readSafeValue(el, inputType);
+      if (safeValue !== undefined) {
+        item.value = safeValue;
+      }
+    }
+
+    elements.push(item);
+  }
+
+  return {
+    url: normalizeText(doc.location.href, MAX_URL_LENGTH) || "about:blank",
+    title: normalizeText(doc.title, MAX_TITLE_LENGTH),
+    captured_at: now(),
+    headings,
+    elements,
+    truncated,
+  };
+}
+
+export interface ObserverLike {
+  observe(target: unknown, options: MutationObserverInit): void;
+  disconnect(): void;
+}
+
+export interface DebouncedObserverOptions {
+  delayMs?: number;
+  observerFactory?: (callback: () => void) => ObserverLike;
+  setTimeoutFn?: (fn: () => void, ms: number) => unknown;
+  clearTimeoutFn?: (handle: unknown) => void;
+}
+
+export interface DebouncedObserverHandle {
+  observer: ObserverLike;
+  disconnect(): void;
+}
+
+export const DEFAULT_OBSERVER_INIT: MutationObserverInit = {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: [
+    "hidden",
+    "style",
+    "class",
+    "aria-hidden",
+    "aria-label",
+    "role",
+    "disabled",
+    "type",
+    "value",
+  ],
+};
+
+export function createDebouncedObserver(
+  target: unknown,
+  onRefresh: () => void,
+  options: DebouncedObserverOptions = {},
+): DebouncedObserverHandle {
+  const delayMs = options.delayMs ?? 250;
+  const observerFactory =
+    options.observerFactory ?? ((callback: () => void) => new MutationObserver(callback));
+  const setTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+  const clearTimeoutFn =
+    options.clearTimeoutFn ?? ((handle) => globalThis.clearTimeout(handle as number));
+
+  let timer: unknown = undefined;
+
+  const observer = observerFactory(() => {
+    if (timer !== undefined) {
+      clearTimeoutFn(timer);
+    }
+    timer = setTimeoutFn(() => {
+      timer = undefined;
+      onRefresh();
+    }, delayMs);
+  });
+
+  observer.observe(target, DEFAULT_OBSERVER_INIT);
+
+  return {
+    observer,
+    disconnect(): void {
+      if (timer !== undefined) {
+        clearTimeoutFn(timer);
+        timer = undefined;
+      }
+      observer.disconnect();
+    },
+  };
+}

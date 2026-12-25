@@ -5,11 +5,12 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc",
-    "test": "tsc && node --test tests/api.test.mjs"
+    "build": "tsc && esbuild src/content.ts --bundle --format=iife --target=es2022 --outfile=dist/content.js",
+    "test": "npm run build && node --test tests/api.test.mjs tests/extractor.test.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",
+    "esbuild": "^0.28.2",
     "typescript": "^7.1.2"
   }
 }

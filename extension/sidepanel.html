@@ -9,8 +9,19 @@
   <body>
     <header class="header">
       <h1>Universal AI Assistant</h1>
-      <p class="subtitle">Phase 0 Echo Test</p>
+      <p class="subtitle">Phase 1 Page Reader</p>
     </header>
+
+    <section class="page-reader" aria-label="Page reader">
+      <div class="page-reader-actions">
+        <button id="read-page-button" type="button">Read page</button>
+      </div>
+      <div id="page-summary" class="page-summary" hidden></div>
+      <details id="raw-json-details" class="raw-json-details" hidden>
+        <summary>Raw JSON</summary>
+        <pre id="raw-json-output" class="raw-json-output"></pre>
+      </details>
+    </section>
 
     <main id="messages" class="messages" aria-live="polite" aria-label="Message history"></main>
 

@@ -2,9 +2,10 @@
   "manifest_version": 3,
   "name": "Universal AI Assistant",
   "version": "0.1.0",
-  "description": "Phase 0 skeleton: side panel echo client for the local FastAPI backend.",
+  "description": "Universal page reader and local assistant side panel.",
   "permissions": [
-    "sidePanel"
+    "sidePanel",
+    "activeTab"
   ],
   "host_permissions": [
     "http://127.0.0.1:8000/*"
@@ -16,6 +17,18 @@
     "service_worker": "dist/background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "dist/content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
   "side_panel": {
     "default_path": "sidepanel.html"
   }
