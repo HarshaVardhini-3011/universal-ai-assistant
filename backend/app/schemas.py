@@ -168,6 +168,16 @@ def _is_allowed_navigation_url(raw_url: str) -> bool:
     return True
 
 
+def _is_absolute_http_url(raw_url: str) -> bool:
+    stripped = raw_url.strip()
+    if not stripped:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        return False
+    parsed = urlparse(stripped)
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
 class NavigateAction(BaseModel):
     """Navigate to an http(s) URL (same-origin by default) or browser history."""
 
@@ -215,3 +225,136 @@ class ActionResult(BaseModel):
         if not self.ok and (self.error is None or not self.error.strip()):
             raise ValueError("Failed ActionResult must include a non-empty error")
         return self
+
+
+class SitemapFormField(BaseModel):
+    """Metadata for a form field captured during crawling (never stores values)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=200)
+    type: str = Field(..., min_length=1, max_length=40)
+    required: bool = False
+
+
+class SitemapForm(BaseModel):
+    """Form metadata discovered on a crawled page."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = Field(..., max_length=2048)
+    method: str = Field(..., min_length=1, max_length=16)
+    fields: list[SitemapFormField] = Field(default_factory=list)
+
+
+class SitemapPage(BaseModel):
+    """Single crawled page entry stored in sitemap.json."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(..., min_length=1, max_length=2048)
+    title: str = Field(..., max_length=500)
+    depth: int = Field(..., ge=0)
+    outgoing_links: list[str] = Field(default_factory=list)
+    forms: list[SitemapForm] = Field(default_factory=list)
+
+
+class SiteMap(BaseModel):
+    """Domain-keyed sitemap produced by POST /crawl."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(..., min_length=1, max_length=255)
+    start_url: str = Field(..., min_length=1, max_length=2048)
+    crawled_at: str = Field(..., min_length=1, max_length=64)
+    pages: list[SitemapPage] = Field(default_factory=list)
+
+
+class CrawlRequest(BaseModel):
+    """Request payload for POST /crawl."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(..., min_length=1, max_length=2048)
+    max_depth: int = Field(default=2, ge=0, le=5)
+    max_pages: int = Field(default=25, ge=1, le=200)
+    delay_seconds: float = Field(default=0.5, ge=0.0, le=10.0)
+    respect_robots: bool = True
+
+    @model_validator(mode="after")
+    def validate_start_url(self) -> "CrawlRequest":
+        if not _is_absolute_http_url(self.url):
+            raise ValueError("Crawl url must be an absolute http or https URL")
+        return self
+
+
+class CrawlResponse(BaseModel):
+    """Response payload for POST /crawl."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(..., min_length=1, max_length=255)
+    start_url: str = Field(..., min_length=1, max_length=2048)
+    pages_crawled: int = Field(..., ge=0)
+    pages_skipped_robots: int = Field(..., ge=0)
+    chunks_indexed: int = Field(..., ge=0)
+    index_path: str = Field(..., min_length=1, max_length=1024)
+    sitemap: SiteMap
+
+
+class RetrievedChunk(BaseModel):
+    """Chunk returned by hybrid dense + BM25 retrieval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(..., min_length=1, max_length=128)
+    url: str = Field(..., min_length=1, max_length=2048)
+    title: str = Field(..., max_length=500)
+    chunk_index: int = Field(..., ge=0)
+    text: str
+    dense_score: float = Field(..., ge=0.0, le=1.0)
+    bm25_score: float = Field(..., ge=0.0)
+    score: float = Field(..., ge=0.0, le=1.0)
+
+
+class Citation(BaseModel):
+    """Source URL citation attached to an AskResponse answer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int = Field(..., ge=1)
+    url: str = Field(..., min_length=1, max_length=2048)
+    title: str = Field(..., max_length=500)
+
+
+class AskRequest(BaseModel):
+    """Request payload for POST /ask."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(..., min_length=1, max_length=255)
+    question: str = Field(..., min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=20)
+    confidence_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def validate_non_blank(self) -> "AskRequest":
+        if not self.domain.strip():
+            raise ValueError("domain must not be blank")
+        if not self.question.strip():
+            raise ValueError("question must not be blank")
+        return self
+
+
+class AskResponse(BaseModel):
+    """Response payload for POST /ask."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(..., min_length=1, max_length=255)
+    question: str = Field(..., min_length=1, max_length=2000)
+    answer: str
+    abstained: bool
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    citations: list[Citation] = Field(default_factory=list)
+    chunks: list[RetrievedChunk] = Field(default_factory=list)
