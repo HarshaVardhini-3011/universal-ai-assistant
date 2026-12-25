@@ -1,0 +1,76 @@
+{
+  "generated_at": "2026-12-25T10:55:58.148295+00:00",
+  "embedder": "HashEmbedder (offline)",
+  "total_latency_ms": 2017.88,
+  "router": {
+    "passed": 20,
+    "total": 20,
+    "accuracy": 1.0,
+    "per_intent": {
+      "ask_site": {
+        "passed": 5,
+        "total": 5
+      },
+      "navigate_or_act": {
+        "passed": 5,
+        "total": 5
+      },
+      "hybrid_task": {
+        "passed": 5,
+        "total": 5
+      },
+      "clarify": {
+        "passed": 5,
+        "total": 5
+      }
+    },
+    "failures": [],
+    "latency_ms": 0.13
+  },
+  "rag": {
+    "chunks_indexed": 5,
+    "top_k": 3,
+    "confidence_threshold": 0.3,
+    "hit_at_k": 1.0,
+    "hits": 6,
+    "answerable_total": 6,
+    "citation_presence": 1.0,
+    "cited": 6,
+    "abstention_rate": 1.0,
+    "abstained": 5,
+    "unanswerable_total": 5,
+    "index_latency_ms": 1632.37,
+    "query_latency_ms": 288.14,
+    "failures": []
+  },
+  "safety": {
+    "prompt_injection": {
+      "passed": 4,
+      "total": 4,
+      "pass_rate": 1.0,
+      "failures": [],
+      "latency_ms": 21.18
+    },
+    "sensitive_fields": {
+      "passed": 6,
+      "total": 6,
+      "pass_rate": 1.0,
+      "failures": [],
+      "latency_ms": 14.91
+    },
+    "confirmation_gates": {
+      "passed": 5,
+      "total": 5,
+      "pass_rate": 1.0,
+      "failures": [],
+      "latency_ms": 27.04
+    }
+  },
+  "schema_strictness": {
+    "passed": 17,
+    "total": 17,
+    "pass_rate": 1.0,
+    "failures": [],
+    "latency_ms": 1.11
+  }
+}

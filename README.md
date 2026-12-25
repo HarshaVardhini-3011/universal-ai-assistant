@@ -1,69 +1,85 @@
-# Universal AI Assistant (Phase 0 – Phase 4)
+# Universal AI Assistant
 
-Local-first universal website assistant built incrementally following [AGENTS.md](AGENTS.md):
+Local-first, site-agnostic Chrome MV3 assistant powered by **FastAPI**, **Playwright**, **ChromaDB**, **BM25 (`rank-bm25`)**, **`sentence-transformers`**, and **Ollama (`Qwen3.5`)** — zero paid APIs, zero site-specific selectors.
 
-- `backend/` — Local Python FastAPI server with strict Pydantic v2 JSON schemas (`Echo`, `PageMap`, `ActionRequest`/`ActionResult`, `CrawlRequest`/`CrawlResponse`, `AskRequest`/`AskResponse`, `AgentRequest`/`PlannedAction`/`FinalAnswer`/`AgentStepResponse`), single-domain Playwright crawler, ChromaDB + BM25 hybrid retrieval, intent router, and local Ollama JSON planner loop.
-- `extension/` — Chrome MV3 side panel extension and content script in TypeScript (`tsc` + `esbuild` bundle for `dist/content.js`).
-- `tests/` — `pytest` suite covering endpoints, schemas, crawler rules, chunking, hybrid retrieval, citations/abstention, Ollama client, intent router, prompt-injection fencing, sensitive blocking, confirmation gates, and max-step bounds.
-- `extension/tests/` — `node --test` suite covering the API client, DOM extractor, redaction, `MutationObserver`, action executor, stale-ID handling, and agent step guards.
+## Architecture Overview
 
-Phase 5 features (evaluation harness / polish pass) are intentionally **not** started here.
+```mermaid
+flowchart LR
+    User["User (Side Panel)"] --> Ext["Chrome MV3 Extension (TypeScript)"]
+    Ext -->|"GET_PAGE_MAP / EXECUTE_ACTION"| CS["Content Script (Extractor + Action Executor)"]
+    Ext -->|"POST /agent/step"| API["FastAPI Backend"]
+    API --> Router["Intent Router"]
+    Router -->|"ask_site"| RAG["Hybrid Retriever (ChromaDB + BM25)"]
+    Router -->|"navigate_or_act / hybrid_task"| Planner["Bounded JSON Planner + Safety Guards"]
+    Planner --> Ollama["Local Ollama (Qwen3.5)"]
+    Planner -->|"hybrid_task"| RAG
+    API -->|"POST /crawl"| Crawler["Single-Domain Playwright Crawler"]
+    Crawler --> Store["backend/data/indexes/<domain>/"]
+    RAG --> Store
+```
+
+## Project Structure
+
+| Path | Responsibility |
+| --- | --- |
+| `extension/` | Chrome MV3 side panel UI, strict TypeScript types/guards, DOM `PageMap` extractor with redaction & debounced `MutationObserver`, element-ID action executor, and `esbuild`-bundled classic `dist/content.js`. |
+| `backend/app/schemas.py` | Strict Pydantic v2 JSON schemas (`extra="forbid"`) for every extension/backend message. |
+| `backend/app/storage.py` | Domain normalization, safe slugging (path-traversal protection), and persistence under `backend/data/indexes/<domain>/`. |
+| `backend/app/crawler.py` | Single-domain `sync_playwright` crawler respecting `robots.txt`, polite delay, `max_depth`, and `max_pages`. |
+| `backend/app/indexer.py` | Overlapping chunker, local `sentence-transformers` embedder, and persistent ChromaDB collection builder. |
+| `backend/app/retriever.py` | Stopword-filtered `BM25Okapi` + dense cosine hybrid search, saturated BM25 scoring, citations, and abstention (`"I could not find this on the site"`). |
+| `backend/app/ollama_client.py` | Local Ollama `/api/chat` structured-JSON client. |
+| `backend/app/router.py` | Deterministic + Ollama fallback intent router (`ask_site`, `navigate_or_act`, `hybrid_task`, `clarify`). |
+| `backend/app/planner.py` | Bounded JSON planner loop with prompt-injection fencing, unknown-ID rejection, sensitive-field blocking, and confirmation gates. |
+| `backend/app/main.py` | FastAPI endpoints: `GET /health`, `POST /echo`, `POST /crawl`, `POST /ask`, `POST /agent/step`. |
+| `backend/eval/` | Offline Phase 5 evaluation harness (`run_eval.py`, `fixtures.py`) and generated Markdown/JSON reports. |
+| `tests/` | `pytest` suites covering schemas, endpoints, crawler, hybrid retrieval, agent safety, and evaluation harness. |
+| `extension/tests/` | `node --test` suites covering API client, extractor/redaction, action executor/stale-IDs, and agent step guards. |
 
 ## Prerequisites
 
-- Python 3.12 (`.venv/` in this workspace)
+- Python 3.12 (workspace virtualenv at `.venv/`)
 - Node.js & npm
 - Google Chrome
-- [Ollama](https://ollama.com/) installed locally (no paid APIs)
+- [Ollama](https://ollama.com/) installed locally
 
-## 1. Local Ollama Setup (Phase 4)
+## Environment Variables
 
-Start Ollama and pull a local Qwen3.5 model:
+| Variable | Default | Description |
+| --- | --- | --- |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama HTTP endpoint (`http`/`https` only). |
+| `OLLAMA_MODEL` | `qwen3.5` | Local Ollama model name (e.g., `qwen3.5`, `qwen3.5:4b`). |
+| `OLLAMA_TIMEOUT_SECONDS` | `60` | HTTP timeout for local Ollama JSON calls. |
+| `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Local `sentence-transformers` embedding model name. |
 
-```powershell
-ollama serve
-ollama pull qwen3.5
-```
+## Quickstart (Windows PowerShell)
 
-Optional environment variables for the backend:
+> **OneDrive tips:** Because this workspace lives under OneDrive, use `.venv\Scripts\...` directly (avoiding older system `python` on `PATH`). When running `uvicorn`, **omit `--reload` or scope it with `--reload-dir backend`** so OneDrive metadata syncs do not trigger reload storms. If `pip install` hits a transient `WinError 32` file lock inside `.venv\`, pause OneDrive sync briefly and re-run the install.
 
-- `OLLAMA_BASE_URL` (default `http://127.0.0.1:11434`)
-- `OLLAMA_MODEL` (default `qwen3.5`)
-- `OLLAMA_TIMEOUT_SECONDS` (default `60`)
-- `EMBEDDING_MODEL` (default `all-MiniLM-L6-v2`)
-
-## 2. Backend Setup & Run
-
-Install local-only backend packages into `.venv` and download Playwright Chromium:
+### 1. Install Backend Packages & Playwright Chromium
 
 ```powershell
 .\.venv\Scripts\pip.exe install -r backend\requirements.txt
 .\.venv\Scripts\playwright.exe install chromium
 ```
 
-Start the FastAPI server locally:
+### 2. Start Local Ollama
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
+ollama serve
+ollama pull qwen3.5
+```
+
+### 3. Start the FastAPI Backend
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload-dir backend --host 127.0.0.1 --port 8000
 ```
 
 Interactive OpenAPI docs and JSON Schemas: `http://127.0.0.1:8000/docs` and `http://127.0.0.1:8000/openapi.json`.
 
-### Key Endpoints
-
-- `GET /health` & `POST /echo` (Phase 0)
-- `POST /crawl` (Phase 3) — single-domain crawl respecting `robots.txt`, polite delay, `max_depth`, and `max_pages`; saves `sitemap.json`, `chunks.json`, and ChromaDB index under `backend/data/indexes/<domain>/`.
-- `POST /ask` (Phase 3) — hybrid dense + BM25 grounded Q&A returning `[1]`/`[2]` URL citations or `"I could not find this on the site"` when below `confidence_threshold` (`404` if domain is not yet indexed).
-- `POST /agent/step` (Phase 4) — routes intent (`ask_site`, `navigate_or_act`, `hybrid_task`, `clarify`) and returns one strict validated step (`act`, `confirm`, `answer`, `clarify`, or `stop`) bounded by `max_steps`.
-
-### Safety Guarantees
-
-- **Page content is untrusted data**: prompt inputs wrap `page_map` and retrieved chunks in `<untrusted_page_map>` / `<untrusted_site_chunks>` delimiters (neutralizing literal closing tags) and instruct the model to ignore embedded directives.
-- **Hard server-side guards**: unknown `target_id`s fail closed (`stop`), `type`/`select` on sensitive fields (password, OTP/2FA, payment/card) are blocked regardless of LLM output, and destructive/submit-like or cross-origin actions pause with `status="confirm"` until explicitly confirmed by the user.
-- **Safe rendering**: side panel renders all text, traces, and abstentions via `textContent` (never `innerHTML`), and citation links accept only `http:` / `https:` URLs.
-- **CORS**: allows `chrome-extension://*` origins only (`allow_credentials=False`).
-
-## 3. Extension Build, Load & Phase 4 Usage
+### 4. Build & Load the Chrome MV3 Extension
 
 ```powershell
 cd extension
@@ -71,25 +87,55 @@ npm install
 npm run build
 ```
 
-1. Open `chrome://extensions`, enable **Developer mode**, and click **Reload** (or **Load unpacked** -> select `extension/`).
-2. Open and reload any normal `http://` or `https://` tab, then open the **Universal AI Assistant** side panel.
-3. Enter a question or task in **Goal or question** and click **Run Agent**:
-   - Site questions route to `ask_site` and render cited answers or abstention.
-   - Multi-step actions execute via the Phase 2 executor, re-read a fresh `PageMap`, and stop at `max_steps` (or when you click **Stop**).
-   - Destructive/submit-like actions pause for **Confirm & Continue** / **Cancel**.
-4. **Read page** and **Action Runner (Debug)** remain available directly below.
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select `extension/` (or click **Reload** after rebuilding).
+3. Open and reload any normal `http://` or `https://` tab, then click the **Universal AI Assistant** icon to open the side panel.
+4. Use **Goal or question** -> **Run Agent** (or **Read page** / **Action Runner (Debug)** directly below).
 
-## 4. Run Tests
+## API Endpoints
 
-Backend tests (`pytest`, 100% offline using fake LLM/embedder + real ChromaDB in `tmp_path`):
+- `GET /health` -> `HealthResponse` (`{"status": "ok"}`)
+- `POST /echo` -> `EchoResponse` (`{"reply": "Echo: <message>"}`)
+- `POST /crawl` -> Crawls one domain politely, saves `sitemap.json`, `chunks.json`, and `chroma/` under `backend/data/indexes/<domain>/` (gitignored).
+- `POST /ask` -> Hybrid dense + BM25 grounded Q&A returning `[1]`/`[2]` URL citations or `"I could not find this on the site"` when below `confidence_threshold` (`404` if domain is not yet crawled).
+- `POST /agent/step` -> Routes intent and executes one bounded planning step returning `act`, `confirm`, `answer`, `clarify`, or `stop`.
+
+Example crawl + ask commands:
 
 ```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/crawl" -Method Post -ContentType "application/json" -Body '{"url":"https://example.com/","max_depth":1,"max_pages":10}'
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/ask" -Method Post -ContentType "application/json" -Body '{"domain":"example.com","question":"What is this site about?"}'
+```
+
+## Evaluation Harness (Phase 5)
+
+Run the offline evaluation suite (measures intent router accuracy, RAG `hit@k`/citations/abstention, prompt-injection resilience, sensitive-field blocking/redaction, confirmation gates, and schema strictness without touching `backend/data/`):
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.eval.run_eval
+```
+
+By default, reports are written to `backend/eval/report.md` and `backend/eval/report.json`. Optional flags:
+
+- `--use-real-embedder` — benchmark with local `sentence-transformers` (`EMBEDDING_MODEL`) instead of the offline `HashEmbedder`
+- `--no-write` — print Markdown summary to stdout only
+- `--output-md <path>` / `--output-json <path>` — write reports to custom paths
+- `--min-router-accuracy <0..1>` — exit non-zero if router accuracy falls below threshold (default `0.90`)
+
+## Run All Tests
+
+```powershell
+# Backend (pytest, 100% offline with fake LLM/embedder + real ChromaDB in tmp_path)
 .\.venv\Scripts\pytest.exe -v
+
+# Extension (typecheck + tsc + esbuild bundle + node --test)
+npm --prefix extension run typecheck
+npm --prefix extension test
 ```
 
-Extension tests (`node --test`):
+## Safety & Trust Guarantees
 
-```powershell
-cd extension
-npm test
-```
+- **Page content is untrusted data**: scripts/styles/iframes are stripped before indexing, prompt inputs fence `page_map` and chunks in `<untrusted_page_map>` / `<untrusted_site_chunks>` (neutralizing closing tags), and the side panel renders all text exclusively via `textContent` (never `innerHTML`).
+- **Sensitive-field protection**: password, OTP/2FA, and payment/card values are completely omitted from `PageMap`, excluded from `sitemap.json`, rejected by `PageMap` schemas if present, and hard-blocked from `type`/`select` in both the executor and planner.
+- **Action & crawl bounds**: single-domain crawling with `robots.txt`, polite delay, `max_depth`, and `max_pages`; `http:`/`https:` scheme guards and default same-origin `navigate`; hard `max_steps` limit; explicit confirmation gate (`status="confirm"`) for destructive/submit-like and cross-origin actions.
+- **Git hygiene**: `.gitignore` excludes `.venv/`, `node_modules/`, `extension/dist/`, `backend/data/`, `.pytest_cache/`, `__pycache__/`, and `.env*` (except `.env.example`).
