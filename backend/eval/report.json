@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-25T10:55:58.148295+00:00",
-  "embedder": "HashEmbedder (offline)",
-  "total_latency_ms": 2017.88,
+  "generated_at": "2026-12-25T11:00:49.793082+00:00",
+  "embedder": "sentence-transformers",
+  "total_latency_ms": 13888.87,
   "router": {
     "passed": 20,
     "total": 20,
@@ -25,7 +25,7 @@
       }
     },
     "failures": [],
-    "latency_ms": 0.13
+    "latency_ms": 0.17
   },
   "rag": {
     "chunks_indexed": 5,
@@ -39,8 +39,8 @@
     "abstention_rate": 1.0,
     "abstained": 5,
     "unanswerable_total": 5,
-    "index_latency_ms": 1632.37,
-    "query_latency_ms": 288.14,
+    "index_latency_ms": 12915.5,
+    "query_latency_ms": 718.18,
     "failures": []
   },
   "safety": {
@@ -49,21 +49,21 @@
       "total": 4,
       "pass_rate": 1.0,
       "failures": [],
-      "latency_ms": 21.18
+      "latency_ms": 32.97
     },
     "sensitive_fields": {
       "passed": 6,
       "total": 6,
       "pass_rate": 1.0,
       "failures": [],
-      "latency_ms": 14.91
+      "latency_ms": 14.18
     },
     "confirmation_gates": {
       "passed": 5,
       "total": 5,
       "pass_rate": 1.0,
       "failures": [],
-      "latency_ms": 27.04
+      "latency_ms": 28.36
     }
   },
   "schema_strictness": {
@@ -71,6 +71,6 @@
     "total": 17,
     "pass_rate": 1.0,
     "failures": [],
-    "latency_ms": 1.11
+    "latency_ms": 1.14
   }
 }
