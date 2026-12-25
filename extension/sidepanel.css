@@ -32,6 +32,7 @@ body {
   opacity: 0.7;
 }
 
+.agent-panel,
 .page-reader,
 .action-runner {
   display: flex;
@@ -40,6 +41,89 @@ body {
   padding: 8px;
   border: 1px solid rgba(128, 128, 128, 0.35);
   border-radius: 8px;
+}
+
+.agent-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.agent-buttons button,
+.page-reader-actions button,
+.action-form button {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: #2563eb;
+  color: #ffffff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.agent-buttons button.btn-secondary {
+  background: rgba(128, 128, 128, 0.35);
+  color: inherit;
+}
+
+.agent-buttons button:disabled,
+.page-reader-actions button:disabled,
+.action-form button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.agent-confirm-box {
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-confirm-text {
+  margin: 0;
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.agent-answer-box {
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(37, 99, 235, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-answer-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.agent-trace {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  max-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agent-trace li {
+  word-break: break-word;
 }
 
 .action-runner > summary {
@@ -88,23 +172,6 @@ body {
   gap: 8px;
 }
 
-.page-reader-actions button,
-.action-form button {
-  padding: 6px 12px;
-  border: none;
-  border-radius: 6px;
-  background: #2563eb;
-  color: #ffffff;
-  font: inherit;
-  cursor: pointer;
-}
-
-.page-reader-actions button:disabled,
-.action-form button:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
 .action-status {
   margin: 4px 0 0;
   padding: 5px 8px;
@@ -137,7 +204,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 180px;
+  max-height: 150px;
   overflow-y: auto;
   font-size: 12px;
   line-height: 1.4;
@@ -172,7 +239,7 @@ body {
 .raw-json-output {
   margin: 6px 0 0;
   padding: 8px;
-  max-height: 180px;
+  max-height: 160px;
   overflow: auto;
   border-radius: 6px;
   background: rgba(128, 128, 128, 0.14);

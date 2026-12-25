@@ -1,11 +1,15 @@
-import { sendEcho } from "./api.js";
+import { isSafeCitationUrl, sendAgentStep, sendEcho } from "./api.js";
 import { validateNavigationUrl } from "./executor.js";
 import {
+  type ActionHistoryItem,
   type ActionRequest,
   type ActionResult,
   type ActionType,
+  type AgentRequest,
   type ExecuteActionMessage,
+  type FinalAnswer,
   type GetPageMapRequest,
+  type IntentType,
   type NavigateAction,
   type NavigateTarget,
   type PageMap,
@@ -33,6 +37,19 @@ const pageSummary = requireElement<HTMLElement>("page-summary");
 const rawJsonDetails = requireElement<HTMLDetailsElement>("raw-json-details");
 const rawJsonOutput = requireElement<HTMLPreElement>("raw-json-output");
 
+const agentForm = requireElement<HTMLFormElement>("agent-form");
+const agentGoalInput = requireElement<HTMLInputElement>("agent-goal-input");
+const agentRunButton = requireElement<HTMLButtonElement>("agent-run-button");
+const agentStopButton = requireElement<HTMLButtonElement>("agent-stop-button");
+const agentConfirmBox = requireElement<HTMLElement>("agent-confirm-box");
+const agentConfirmText = requireElement<HTMLParagraphElement>("agent-confirm-text");
+const agentConfirmYes = requireElement<HTMLButtonElement>("agent-confirm-yes");
+const agentConfirmNo = requireElement<HTMLButtonElement>("agent-confirm-no");
+const agentAnswerBox = requireElement<HTMLElement>("agent-answer-box");
+const agentAnswerText = requireElement<HTMLParagraphElement>("agent-answer-text");
+const agentCitationsList = requireElement<HTMLUListElement>("agent-citations-list");
+const agentTrace = requireElement<HTMLUListElement>("agent-trace");
+
 const actionForm = requireElement<HTMLFormElement>("action-form");
 const actionSelect = requireElement<HTMLSelectElement>("action-select");
 const actionTargetIdInput = requireElement<HTMLInputElement>("action-target-id");
@@ -57,6 +74,20 @@ const fieldNavTarget = requireElement<HTMLElement>("field-nav-target");
 const fieldNavUrl = requireElement<HTMLElement>("field-nav-url");
 const fieldAllowCrossOrigin = requireElement<HTMLElement>("field-allow-cross-origin");
 
+const DEFAULT_MAX_STEPS = 8;
+
+interface AgentSession {
+  tabId: number;
+  goal: string;
+  step: number;
+  maxSteps: number;
+  history: ActionHistoryItem[];
+  intentOverride?: IntentType;
+}
+
+let activeAgentSession: AgentSession | null = null;
+let agentCancelled = false;
+
 function setError(message: string | null): void {
   if (message === null) {
     statusEl.textContent = "";
@@ -74,6 +105,34 @@ function appendMessage(role: "user" | "reply", text: string): void {
   item.textContent = text;
   messages.appendChild(item);
   messages.scrollTop = messages.scrollHeight;
+}
+
+function appendTraceLine(text: string): void {
+  const li = document.createElement("li");
+  li.textContent = text;
+  agentTrace.appendChild(li);
+  agentTrace.hidden = false;
+  agentTrace.scrollTop = agentTrace.scrollHeight;
+}
+
+function renderFinalAnswer(finalAnswer: FinalAnswer): void {
+  agentAnswerText.textContent = finalAnswer.answer;
+  agentCitationsList.replaceChildren();
+  for (const citation of finalAnswer.citations) {
+    const li = document.createElement("li");
+    if (isSafeCitationUrl(citation.url)) {
+      const link = document.createElement("a");
+      link.href = citation.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = `[${citation.id}] ${citation.title || citation.url}`;
+      li.appendChild(link);
+    } else {
+      li.textContent = `[${citation.id}] ${citation.title || citation.url}`;
+    }
+    agentCitationsList.appendChild(li);
+  }
+  agentAnswerBox.hidden = false;
 }
 
 function appendSummaryLine(container: HTMLElement, label: string, value: string): void {
@@ -304,6 +363,195 @@ async function executeTabNavigation(tabId: number, request: NavigateAction): Pro
   return { ok: true, action: "navigate", page_map: freshMap };
 }
 
+async function runSingleAction(tabId: number, request: ActionRequest): Promise<ActionResult> {
+  if (request.action === "navigate") {
+    return executeTabNavigation(tabId, request);
+  }
+  const msg: ExecuteActionMessage = { type: "EXECUTE_ACTION", request };
+  const response: unknown = await chrome.tabs.sendMessage(tabId, msg);
+  if (!isActionResult(response)) {
+    throw new Error("Received an invalid ActionResult from the page.");
+  }
+  return response;
+}
+
+function setAgentBusy(busy: boolean): void {
+  agentRunButton.disabled = busy;
+  agentGoalInput.disabled = busy;
+  agentStopButton.hidden = !busy;
+}
+
+async function continueAgentLoop(session: AgentSession, confirmedNext: boolean): Promise<void> {
+  setAgentBusy(true);
+  agentConfirmBox.hidden = true;
+
+  let confirmed = confirmedNext;
+
+  try {
+    while (session.step <= session.maxSteps && !agentCancelled) {
+      const pageMap = await fetchPageMap(session.tabId);
+      renderPageMap(pageMap);
+
+      const req: AgentRequest = {
+        goal: session.goal,
+        page_map: pageMap,
+        step: session.step,
+        max_steps: session.maxSteps,
+        history: session.history,
+        confirmed,
+        ...(session.intentOverride !== undefined
+          ? { intent_override: session.intentOverride }
+          : {}),
+      };
+      confirmed = false;
+
+      const stepRes = await sendAgentStep(req);
+      session.intentOverride = stepRes.intent;
+
+      if (agentCancelled) {
+        appendTraceLine("Cancelled by user.");
+        break;
+      }
+
+      if (stepRes.status === "clarify") {
+        appendTraceLine(`Step ${stepRes.step} [${stepRes.intent}]: clarification needed.`);
+        renderFinalAnswer({
+          answer: stepRes.clarification_question ?? "Could you clarify your request?",
+          abstained: false,
+          confidence: 0,
+          citations: [],
+        });
+        activeAgentSession = null;
+        return;
+      }
+
+      if (stepRes.status === "answer" && stepRes.final_answer !== undefined) {
+        appendTraceLine(
+          `Step ${stepRes.step} [${stepRes.intent}]: answered${stepRes.final_answer.abstained ? " (abstained)" : ""}.`,
+        );
+        renderFinalAnswer(stepRes.final_answer);
+        activeAgentSession = null;
+        return;
+      }
+
+      if (stepRes.status === "confirm" && stepRes.planned_action !== undefined) {
+        appendTraceLine(
+          `Step ${stepRes.step} [${stepRes.intent}]: awaiting confirmation for ${stepRes.planned_action.action.action}.`,
+        );
+        agentConfirmText.textContent =
+          stepRes.planned_action.confirmation_prompt ??
+          `Confirm action: ${stepRes.planned_action.action.action}?`;
+        agentConfirmBox.hidden = false;
+        activeAgentSession = session;
+        return;
+      }
+
+      if (stepRes.status === "stop") {
+        appendTraceLine(`Stopped at step ${stepRes.step}: ${stepRes.error ?? "Finished."}`);
+        if (stepRes.final_answer !== undefined) {
+          renderFinalAnswer(stepRes.final_answer);
+        } else if (stepRes.error !== undefined) {
+          setError(stepRes.error);
+        }
+        activeAgentSession = null;
+        return;
+      }
+
+      if (stepRes.status === "act" && stepRes.planned_action !== undefined) {
+        const planned = stepRes.planned_action;
+        appendTraceLine(
+          `Step ${stepRes.step} [${stepRes.intent}]: ${planned.action.action} — ${planned.reason}`,
+        );
+        const execResult = await runSingleAction(session.tabId, planned.action);
+        renderActionResult(execResult);
+
+        const historyItem: ActionHistoryItem = {
+          step: session.step,
+          action: planned.action,
+          ok: execResult.ok,
+          ...(execResult.error !== undefined ? { error: execResult.error } : {}),
+        };
+        session.history.push(historyItem);
+        session.step += 1;
+
+        if (!execResult.ok) {
+          appendTraceLine(`Action failed: ${execResult.error ?? "Unknown error"}`);
+        }
+        continue;
+      }
+
+      setError("Agent returned an unexpected response shape.");
+      break;
+    }
+
+    if (session.step > session.maxSteps && !agentCancelled) {
+      appendTraceLine(`Stopped: reached max steps (${session.maxSteps}).`);
+    }
+    activeAgentSession = null;
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    setError(`Agent error: ${detail}`);
+    activeAgentSession = null;
+  } finally {
+    setAgentBusy(false);
+  }
+}
+
+agentForm.addEventListener("submit", async (event: SubmitEvent) => {
+  event.preventDefault();
+  setError(null);
+
+  const goal = agentGoalInput.value.trim();
+  if (goal.length === 0) {
+    return;
+  }
+
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const activeTab = tabs[0];
+  if (activeTab?.id === undefined) {
+    setError("No active tab found.");
+    return;
+  }
+
+  agentCancelled = false;
+  agentAnswerBox.hidden = true;
+  agentConfirmBox.hidden = true;
+  agentTrace.replaceChildren();
+  agentTrace.hidden = true;
+
+  activeAgentSession = {
+    tabId: activeTab.id,
+    goal,
+    step: 1,
+    maxSteps: DEFAULT_MAX_STEPS,
+    history: [],
+  };
+
+  await continueAgentLoop(activeAgentSession, false);
+});
+
+agentStopButton.addEventListener("click", () => {
+  agentCancelled = true;
+  activeAgentSession = null;
+  agentConfirmBox.hidden = true;
+  setAgentBusy(false);
+});
+
+agentConfirmYes.addEventListener("click", async () => {
+  if (activeAgentSession === null) {
+    return;
+  }
+  agentCancelled = false;
+  await continueAgentLoop(activeAgentSession, true);
+});
+
+agentConfirmNo.addEventListener("click", () => {
+  appendTraceLine("Action cancelled by user.");
+  agentConfirmBox.hidden = true;
+  activeAgentSession = null;
+  setAgentBusy(false);
+});
+
 actionSelect.addEventListener("change", updateActionFormVisibility);
 actionNavTarget.addEventListener("change", updateActionFormVisibility);
 updateActionFormVisibility();
@@ -351,19 +599,7 @@ actionForm.addEventListener("submit", async (event: SubmitEvent) => {
       return;
     }
 
-    let result: ActionResult;
-    if (built.action === "navigate") {
-      result = await executeTabNavigation(activeTab.id, built);
-    } else {
-      const msg: ExecuteActionMessage = { type: "EXECUTE_ACTION", request: built };
-      const response: unknown = await chrome.tabs.sendMessage(activeTab.id, msg);
-      if (!isActionResult(response)) {
-        setError("Received an invalid ActionResult from the page.");
-        return;
-      }
-      result = response;
-    }
-
+    const result = await runSingleAction(activeTab.id, built);
     renderActionResult(result);
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error);

@@ -358,3 +358,114 @@ class AskResponse(BaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0)
     citations: list[Citation] = Field(default_factory=list)
     chunks: list[RetrievedChunk] = Field(default_factory=list)
+
+
+IntentType = Literal["ask_site", "navigate_or_act", "hybrid_task", "clarify"]
+AgentStepStatus = Literal["act", "confirm", "answer", "clarify", "stop"]
+
+
+class ActionHistoryItem(BaseModel):
+    """Summary of a previously executed step passed into POST /agent/step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step: int = Field(..., ge=1, le=20)
+    action: ActionRequest
+    ok: bool
+    error: str | None = Field(default=None, max_length=500)
+
+
+class AgentRequest(BaseModel):
+    """Request payload for POST /agent/step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    goal: str = Field(..., min_length=1, max_length=2000)
+    page_map: PageMap
+    step: int = Field(default=1, ge=1, le=21)
+    max_steps: int = Field(default=8, ge=1, le=20)
+    history: list[ActionHistoryItem] = Field(default_factory=list, max_length=20)
+    confirmed: bool = False
+    domain: str | None = Field(default=None, max_length=255)
+    intent_override: IntentType | None = None
+
+    @model_validator(mode="after")
+    def validate_goal_not_blank(self) -> "AgentRequest":
+        if not self.goal.strip():
+            raise ValueError("goal must not be blank")
+        return self
+
+
+class PlannedAction(BaseModel):
+    """Single validated action proposed by the planner."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: ActionRequest
+    reason: str = Field(..., min_length=1, max_length=300)
+    requires_confirmation: bool = False
+    confirmation_prompt: str | None = Field(default=None, max_length=300)
+
+
+class FinalAnswer(BaseModel):
+    """Final grounded answer or abstention returned by POST /agent/step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str = Field(..., min_length=1, max_length=4000)
+    abstained: bool = False
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class AgentStepResponse(BaseModel):
+    """Response payload for POST /agent/step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    intent: IntentType
+    status: AgentStepStatus
+    step: int = Field(..., ge=1, le=20)
+    max_steps: int = Field(..., ge=1, le=20)
+    planned_action: PlannedAction | None = None
+    final_answer: FinalAnswer | None = None
+    clarification_question: str | None = Field(default=None, max_length=500)
+    retrieved_chunks: list[RetrievedChunk] = Field(default_factory=list)
+    error: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_status_fields(self) -> "AgentStepResponse":
+        if self.status == "act":
+            if self.planned_action is None:
+                raise ValueError("status='act' requires planned_action")
+            if self.final_answer is not None or self.clarification_question is not None:
+                raise ValueError("status='act' must not include final_answer or clarification_question")
+            if self.error is not None:
+                raise ValueError("status='act' must not include error")
+        elif self.status == "confirm":
+            if self.planned_action is None or not self.planned_action.requires_confirmation:
+                raise ValueError("status='confirm' requires planned_action with requires_confirmation=True")
+            if self.final_answer is not None or self.clarification_question is not None:
+                raise ValueError("status='confirm' must not include final_answer or clarification_question")
+            if self.error is not None:
+                raise ValueError("status='confirm' must not include error")
+        elif self.status == "answer":
+            if self.final_answer is None:
+                raise ValueError("status='answer' requires final_answer")
+            if self.planned_action is not None or self.clarification_question is not None:
+                raise ValueError("status='answer' must not include planned_action or clarification_question")
+            if self.error is not None:
+                raise ValueError("status='answer' must not include error")
+        elif self.status == "clarify":
+            if self.clarification_question is None or not self.clarification_question.strip():
+                raise ValueError("status='clarify' requires non-empty clarification_question")
+            if self.planned_action is not None or self.final_answer is not None:
+                raise ValueError("status='clarify' must not include planned_action or final_answer")
+            if self.error is not None:
+                raise ValueError("status='clarify' must not include error")
+        elif self.status == "stop":
+            if self.planned_action is not None:
+                raise ValueError("status='stop' must not include planned_action")
+            if (self.error is None or not self.error.strip()) and self.final_answer is None:
+                raise ValueError("status='stop' requires error or final_answer")
+        return self

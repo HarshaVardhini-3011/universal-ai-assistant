@@ -9,8 +9,42 @@
   <body>
     <header class="header">
       <h1>Universal AI Assistant</h1>
-      <p class="subtitle">Phase 2 Action Engine</p>
+      <p class="subtitle">Phase 4 Local Agent</p>
     </header>
+
+    <section class="agent-panel" aria-label="Agent assistant">
+      <form id="agent-form" class="agent-form">
+        <label class="field">
+          <span>Goal or question</span>
+          <input
+            id="agent-goal-input"
+            type="text"
+            placeholder="Ask about this site or describe an action..."
+            autocomplete="off"
+            required
+          />
+        </label>
+        <div class="agent-buttons">
+          <button id="agent-run-button" type="submit">Run Agent</button>
+          <button id="agent-stop-button" type="button" class="btn-secondary" hidden>Stop</button>
+        </div>
+      </form>
+
+      <div id="agent-confirm-box" class="agent-confirm-box" hidden>
+        <p id="agent-confirm-text" class="agent-confirm-text"></p>
+        <div class="agent-buttons">
+          <button id="agent-confirm-yes" type="button">Confirm &amp; Continue</button>
+          <button id="agent-confirm-no" type="button" class="btn-secondary">Cancel</button>
+        </div>
+      </div>
+
+      <div id="agent-answer-box" class="agent-answer-box" hidden>
+        <p id="agent-answer-text" class="agent-answer-text"></p>
+        <ul id="agent-citations-list" class="summary-list"></ul>
+      </div>
+
+      <ul id="agent-trace" class="agent-trace" aria-live="polite" hidden></ul>
+    </section>
 
     <section class="page-reader" aria-label="Page reader">
       <div class="page-reader-actions">
@@ -23,7 +57,7 @@
       </details>
     </section>
 
-    <details class="action-runner" open>
+    <details class="action-runner">
       <summary>Action Runner (Debug)</summary>
       <form id="action-form" class="action-form">
         <label class="field">
@@ -107,7 +141,7 @@
       <input
         id="message-input"
         type="text"
-        placeholder="Type a message..."
+        placeholder="Type an echo message..."
         autocomplete="off"
         required
       />

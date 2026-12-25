@@ -114,6 +114,70 @@ export interface ExecuteActionMessage {
   request: ActionRequest;
 }
 
+export type IntentType = "ask_site" | "navigate_or_act" | "hybrid_task" | "clarify";
+export type AgentStepStatus = "act" | "confirm" | "answer" | "clarify" | "stop";
+
+export interface ActionHistoryItem {
+  step: number;
+  action: ActionRequest;
+  ok: boolean;
+  error?: string;
+}
+
+export interface AgentRequest {
+  goal: string;
+  page_map: PageMap;
+  step?: number;
+  max_steps?: number;
+  history?: ActionHistoryItem[];
+  confirmed?: boolean;
+  domain?: string;
+  intent_override?: IntentType;
+}
+
+export interface PlannedAction {
+  action: ActionRequest;
+  reason: string;
+  requires_confirmation: boolean;
+  confirmation_prompt?: string;
+}
+
+export interface Citation {
+  id: number;
+  url: string;
+  title: string;
+}
+
+export interface RetrievedChunk {
+  chunk_id: string;
+  url: string;
+  title: string;
+  chunk_index: number;
+  text: string;
+  dense_score: number;
+  bm25_score: number;
+  score: number;
+}
+
+export interface FinalAnswer {
+  answer: string;
+  abstained: boolean;
+  confidence: number;
+  citations: Citation[];
+}
+
+export interface AgentStepResponse {
+  intent: IntentType;
+  status: AgentStepStatus;
+  step: number;
+  max_steps: number;
+  planned_action?: PlannedAction;
+  final_answer?: FinalAnswer;
+  clarification_question?: string;
+  retrieved_chunks?: RetrievedChunk[];
+  error?: string;
+}
+
 export type PageMapMessageResponse =
   | { ok: true; page_map: PageMap }
   | { ok: false; error: string };
@@ -474,6 +538,199 @@ export function isActionResult(value: unknown): value is ActionResult {
 
 const RESPONSE_OK_KEYS = new Set(["ok", "page_map"]);
 const RESPONSE_ERR_KEYS = new Set(["ok", "error"]);
+
+const INTENT_TYPES: ReadonlySet<string> = new Set([
+  "ask_site",
+  "navigate_or_act",
+  "hybrid_task",
+  "clarify",
+]);
+const AGENT_STEP_STATUSES: ReadonlySet<string> = new Set([
+  "act",
+  "confirm",
+  "answer",
+  "clarify",
+  "stop",
+]);
+const CITATION_KEYS = new Set(["id", "url", "title"]);
+const CHUNK_KEYS = new Set([
+  "chunk_id",
+  "url",
+  "title",
+  "chunk_index",
+  "text",
+  "dense_score",
+  "bm25_score",
+  "score",
+]);
+const PLANNED_ACTION_KEYS = new Set([
+  "action",
+  "reason",
+  "requires_confirmation",
+  "confirmation_prompt",
+]);
+const FINAL_ANSWER_KEYS = new Set(["answer", "abstained", "confidence", "citations"]);
+const AGENT_STEP_RESPONSE_KEYS = new Set([
+  "intent",
+  "status",
+  "step",
+  "max_steps",
+  "planned_action",
+  "final_answer",
+  "clarification_question",
+  "retrieved_chunks",
+  "error",
+]);
+
+export function isCitation(value: unknown): value is Citation {
+  if (!isRecord(value) || !hasOnlyKeys(value, CITATION_KEYS)) {
+    return false;
+  }
+  const id = value["id"];
+  return (
+    typeof id === "number" &&
+    Number.isInteger(id) &&
+    id >= 1 &&
+    isNonEmptyString(value["url"], MAX_URL_LENGTH) &&
+    isBoundedString(value["title"], MAX_TITLE_LENGTH)
+  );
+}
+
+export function isRetrievedChunk(value: unknown): value is RetrievedChunk {
+  if (!isRecord(value) || !hasOnlyKeys(value, CHUNK_KEYS)) {
+    return false;
+  }
+  const { chunk_index, dense_score, bm25_score, score } = value;
+  return (
+    isNonEmptyString(value["chunk_id"], 128) &&
+    isNonEmptyString(value["url"], MAX_URL_LENGTH) &&
+    isBoundedString(value["title"], MAX_TITLE_LENGTH) &&
+    typeof chunk_index === "number" &&
+    Number.isInteger(chunk_index) &&
+    chunk_index >= 0 &&
+    typeof value["text"] === "string" &&
+    typeof dense_score === "number" &&
+    dense_score >= 0 &&
+    dense_score <= 1 &&
+    typeof bm25_score === "number" &&
+    bm25_score >= 0 &&
+    typeof score === "number" &&
+    score >= 0 &&
+    score <= 1
+  );
+}
+
+export function isPlannedAction(value: unknown): value is PlannedAction {
+  if (!isRecord(value) || !hasOnlyKeys(value, PLANNED_ACTION_KEYS)) {
+    return false;
+  }
+  if (
+    !isActionRequest(value["action"]) ||
+    !isNonEmptyString(value["reason"], 300) ||
+    typeof value["requires_confirmation"] !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "confirmation_prompt") &&
+    !isBoundedString(value["confirmation_prompt"], 300)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isFinalAnswer(value: unknown): value is FinalAnswer {
+  if (!isRecord(value) || !hasOnlyKeys(value, FINAL_ANSWER_KEYS)) {
+    return false;
+  }
+  const { confidence, citations } = value;
+  return (
+    isNonEmptyString(value["answer"], 4000) &&
+    typeof value["abstained"] === "boolean" &&
+    typeof confidence === "number" &&
+    confidence >= 0 &&
+    confidence <= 1 &&
+    Array.isArray(citations) &&
+    citations.every(isCitation)
+  );
+}
+
+export function isAgentStepResponse(value: unknown): value is AgentStepResponse {
+  if (!isRecord(value) || !hasOnlyKeys(value, AGENT_STEP_RESPONSE_KEYS)) {
+    return false;
+  }
+  const intent = value["intent"];
+  const status = value["status"];
+  const step = value["step"];
+  const maxSteps = value["max_steps"];
+
+  if (
+    typeof intent !== "string" ||
+    !INTENT_TYPES.has(intent) ||
+    typeof status !== "string" ||
+    !AGENT_STEP_STATUSES.has(status) ||
+    typeof step !== "number" ||
+    !Number.isInteger(step) ||
+    step < 1 ||
+    step > 20 ||
+    typeof maxSteps !== "number" ||
+    !Number.isInteger(maxSteps) ||
+    maxSteps < 1 ||
+    maxSteps > 20
+  ) {
+    return false;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, "retrieved_chunks")) {
+    const chunks = value["retrieved_chunks"];
+    if (!Array.isArray(chunks) || !chunks.every(isRetrievedChunk)) {
+      return false;
+    }
+  }
+
+  const hasPlanned = Object.prototype.hasOwnProperty.call(value, "planned_action");
+  const hasAnswer = Object.prototype.hasOwnProperty.call(value, "final_answer");
+  const hasClarify = Object.prototype.hasOwnProperty.call(value, "clarification_question");
+  const hasError = Object.prototype.hasOwnProperty.call(value, "error");
+
+  switch (status) {
+    case "act":
+      return hasPlanned && isPlannedAction(value["planned_action"]) && !hasAnswer && !hasClarify && !hasError;
+    case "confirm":
+      return (
+        hasPlanned &&
+        isPlannedAction(value["planned_action"]) &&
+        value["planned_action"].requires_confirmation === true &&
+        !hasAnswer &&
+        !hasClarify &&
+        !hasError
+      );
+    case "answer":
+      return hasAnswer && isFinalAnswer(value["final_answer"]) && !hasPlanned && !hasClarify && !hasError;
+    case "clarify":
+      return (
+        hasClarify &&
+        isNonEmptyString(value["clarification_question"], MAX_ERROR_LENGTH) &&
+        !hasPlanned &&
+        !hasAnswer &&
+        !hasError
+      );
+    case "stop":
+      if (hasPlanned) {
+        return false;
+      }
+      if (hasError && !isNonEmptyString(value["error"], MAX_ERROR_LENGTH)) {
+        return false;
+      }
+      if (hasAnswer && !isFinalAnswer(value["final_answer"])) {
+        return false;
+      }
+      return hasError || hasAnswer;
+    default:
+      return false;
+  }
+}
 
 export function isPageMapMessageResponse(value: unknown): value is PageMapMessageResponse {
   if (!isRecord(value)) {

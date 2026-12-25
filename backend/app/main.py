@@ -1,4 +1,4 @@
-"""FastAPI backend exposing Phase 0 echo and Phase 3 crawl/ask endpoints."""
+"""FastAPI backend exposing echo, crawl/ask, and bounded local agent endpoints."""
 
 from __future__ import annotations
 
@@ -8,8 +8,12 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.crawler import crawl_site
 from backend.app.indexer import index_domain_pages
+from backend.app.ollama_client import OllamaError
+from backend.app.planner import run_agent_step
 from backend.app.retriever import answer_question
 from backend.app.schemas import (
+    AgentRequest,
+    AgentStepResponse,
     AskRequest,
     AskResponse,
     CrawlRequest,
@@ -21,8 +25,8 @@ from backend.app.schemas import (
 
 app = FastAPI(
     title="Universal AI Assistant API",
-    version="0.3.0",
-    description="Local FastAPI backend with echo, single-domain crawler, and hybrid retrieval.",
+    version="0.4.0",
+    description="Local FastAPI backend with echo, crawler/retrieval, and Ollama agent planner.",
 )
 
 app.add_middleware(
@@ -90,5 +94,20 @@ async def ask(payload: AskRequest) -> AskResponse:
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"{exc}. Run POST /crawl first.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post(
+    "/agent/step",
+    response_model=AgentStepResponse,
+    response_model_exclude_none=True,
+)
+async def agent_step(payload: AgentRequest) -> AgentStepResponse:
+    """Run one bounded intent-routed planning step via local Ollama."""
+    try:
+        return await anyio.to_thread.run_sync(lambda: run_agent_step(payload))
+    except OllamaError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
