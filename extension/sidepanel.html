@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Universal AI Assistant</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="header">
+      <h1>Universal AI Assistant</h1>
+      <p class="subtitle">Phase 0 Echo Test</p>
+    </header>
+
+    <main id="messages" class="messages" aria-live="polite" aria-label="Message history"></main>
+
+    <p id="status" class="status" role="alert" aria-live="assertive" hidden></p>
+
+    <form id="echo-form" class="composer">
+      <label class="sr-only" for="message-input">Message</label>
+      <input
+        id="message-input"
+        type="text"
+        placeholder="Type a message..."
+        autocomplete="off"
+        required
+      />
+      <button id="send-button" type="submit">Send</button>
+    </form>
+
+    <script type="module" src="dist/sidepanel.js"></script>
+  </body>
+</html>
