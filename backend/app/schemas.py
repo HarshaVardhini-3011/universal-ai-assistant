@@ -389,6 +389,43 @@ class GuideStep(BaseModel):
     instruction: str = Field(..., min_length=1, max_length=400)
 
 
+class VisitedPageRef(BaseModel):
+    """Compact record of a previously visited page within the same origin."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(..., min_length=1, max_length=2048)
+    title: str = Field(default="", max_length=500)
+    origin: str = Field(..., min_length=1, max_length=255)
+
+
+class FocusedEntity(BaseModel):
+    """Last non-sensitive entity discussed or selected (never stores DOM refs or values)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=200)
+    role: str = Field(default="unknown", max_length=40)
+    price: str | None = Field(default=None, max_length=32)
+    url: str | None = Field(default=None, max_length=2048)
+    source_url: str = Field(..., min_length=1, max_length=2048)
+
+
+class ConversationContext(BaseModel):
+    """Bounded, origin-isolated multi-step task and conversational context."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_origin: str | None = Field(default=None, max_length=255)
+    active_task: str | None = Field(default=None, max_length=500)
+    visited_pages: list[VisitedPageRef] = Field(default_factory=list, max_length=10)
+    completed_steps: list[str] = Field(default_factory=list, max_length=12)
+    last_entity: FocusedEntity | None = None
+    pending_clarification: str | None = Field(default=None, max_length=500)
+    last_answer_summary: str | None = Field(default=None, max_length=600)
+    last_interrupted_step: str | None = Field(default=None, max_length=300)
+
+
 class AgentRequest(BaseModel):
     """Request payload for POST /agent/step and POST /agent/step/async."""
 
@@ -401,6 +438,7 @@ class AgentRequest(BaseModel):
     max_steps: int = Field(default=8, ge=1, le=20)
     max_retries: int = Field(default=1, ge=0, le=3)
     history: list[ActionHistoryItem] = Field(default_factory=list, max_length=20)
+    context: ConversationContext | None = None
     confirmed: bool = False
     domain: str | None = Field(default=None, max_length=255)
     intent_override: IntentType | None = None
@@ -448,6 +486,7 @@ class AgentStepResponse(BaseModel):
     final_answer: FinalAnswer | None = None
     clarification_question: str | None = Field(default=None, max_length=500)
     retrieved_chunks: list[RetrievedChunk] = Field(default_factory=list)
+    updated_context: ConversationContext | None = None
     error: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode="after")

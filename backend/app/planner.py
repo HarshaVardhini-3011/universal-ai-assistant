@@ -11,6 +11,11 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from backend.app.context import (
+    record_step_outcome,
+    resolve_followup_reference,
+    sanitize_context_for_page,
+)
 from backend.app.indexer import Embedder
 from backend.app.ollama_client import LLMClient, get_default_ollama_client
 from backend.app.retriever import ABSTAIN_MESSAGE, answer_question, hybrid_search, tokenize
@@ -22,6 +27,7 @@ from backend.app.schemas import (
     AgentStepResponse,
     Citation,
     ClickAction,
+    ConversationContext,
     FinalAnswer,
     GuideStep,
     HighlightAction,
@@ -246,6 +252,34 @@ def build_planner_messages(
                 "<untrusted_site_chunks>",
                 _build_chunks_payload(chunks),
                 "</untrusted_site_chunks>",
+            ]
+        )
+
+    if request.context is not None and (
+        request.context.active_task
+        or request.context.last_entity is not None
+        or request.context.visited_pages
+    ):
+        ctx_compact = {
+            "session_origin": request.context.session_origin,
+            "active_task": request.context.active_task,
+            "visited_urls": [p.url for p in request.context.visited_pages[-5:]],
+            "completed_steps": request.context.completed_steps[-5:],
+            "last_entity": (
+                {
+                    "name": request.context.last_entity.name,
+                    "role": request.context.last_entity.role,
+                    "price": request.context.last_entity.price,
+                }
+                if request.context.last_entity is not None
+                else None
+            ),
+        }
+        user_sections.extend(
+            [
+                "<untrusted_session_context>",
+                neutralize_delimiters(json.dumps(ctx_compact, ensure_ascii=False)),
+                "</untrusted_session_context>",
             ]
         )
 
@@ -1124,6 +1158,32 @@ def run_agent_step(
     use_deterministic: bool = True,
 ) -> AgentStepResponse:
     """Execute one bounded planning step with Guide/Answer/Act modes and hard safety guards."""
+    active_ctx = sanitize_context_for_page(request.context, request.page_map)
+    request = request.model_copy(update={"context": active_ctx})
+    resp = _run_agent_step_inner(
+        request,
+        active_ctx=active_ctx,
+        llm=llm,
+        base_dir=base_dir,
+        embedder=embedder,
+        confidence_threshold=confidence_threshold,
+        use_deterministic=use_deterministic,
+    )
+    updated_ctx = record_step_outcome(active_ctx, request.goal, request.page_map, resp)
+    return resp.model_copy(update={"updated_context": updated_ctx})
+
+
+def _run_agent_step_inner(
+    request: AgentRequest,
+    *,
+    active_ctx: ConversationContext,
+    llm: LLMClient | None = None,
+    base_dir: Path = DEFAULT_INDEX_ROOT,
+    embedder: Embedder | None = None,
+    confidence_threshold: float = 0.35,
+    use_deterministic: bool = True,
+) -> AgentStepResponse:
+    """Inner planning logic; outer wrapper isolates and updates ConversationContext."""
     clamped_step = min(request.step, request.max_steps)
 
     # 1. Hard max-steps bound (never calls LLM once exhausted).
@@ -1139,12 +1199,54 @@ def run_agent_step(
             error=f"Reached maximum allowed steps ({request.max_steps})",
         )
 
-    # 2. Explicit mode override (Answer / Guide / Act) or intent router when mode='auto'.
+    # 2. Explicit Guide Mode always returns non-executing guidance first.
+    if request.mode == "guide":
+        return _run_guide_step(request, llm=llm)
+
+    # 2a. Safe follow-up reference resolution BEFORE invoking LLM intent router
+    # (never executes in Guide Mode; always revalidates live PageMap & safety gates).
+    if use_deterministic and request.intent_override != "guide":
+        followup = resolve_followup_reference(
+            request.goal,
+            request.page_map,
+            active_ctx,
+            step=clamped_step,
+            max_steps=request.max_steps,
+            intent=request.intent_override or "auto",
+        )
+        if followup is not None:
+            if followup.status == "act" and followup.planned_action is not None:
+                f_action = followup.planned_action.action
+                f_tid = getattr(f_action, "target_id", None)
+                f_el = next((el for el in request.page_map.elements if el.id == f_tid), None) if f_tid else None
+                if f_action.action in {"type", "select"} and f_el is not None and f_el.sensitive:
+                    return AgentStepResponse(
+                        intent=followup.intent,
+                        status="stop",
+                        step=clamped_step,
+                        max_steps=request.max_steps,
+                        error=f"Blocked action '{f_action.action}' on sensitive field {f_el.id}",
+                    )
+                must_confirm, prompt = needs_confirmation(f_action, f_el, followup.planned_action.reason)
+                if must_confirm and not request.confirmed:
+                    return AgentStepResponse(
+                        intent=followup.intent,
+                        status="confirm",
+                        step=clamped_step,
+                        max_steps=request.max_steps,
+                        planned_action=PlannedAction(
+                            action=f_action,
+                            reason=followup.planned_action.reason,
+                            requires_confirmation=True,
+                            confirmation_prompt=prompt or "Confirm this action before proceeding?",
+                        ),
+                    )
+            return followup
+
+    # 2b. Explicit mode override (Answer / Act) or intent router when mode='auto'.
     if request.mode == "answer":
         intent = "ask_site"
         clarify_question = ""
-    elif request.mode == "guide":
-        return _run_guide_step(request, llm=llm)
     elif request.mode == "act":
         intent = request.intent_override if request.intent_override in {"navigate_or_act", "hybrid_task"} else "navigate_or_act"
         clarify_question = ""

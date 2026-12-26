@@ -134,6 +134,31 @@ export interface GuideStep {
   instruction: string;
 }
 
+export interface VisitedPageRef {
+  url: string;
+  title: string;
+  origin: string;
+}
+
+export interface FocusedEntity {
+  name: string;
+  role: string;
+  price?: string | null;
+  url?: string | null;
+  source_url: string;
+}
+
+export interface ConversationContext {
+  session_origin?: string | null;
+  active_task?: string | null;
+  visited_pages?: VisitedPageRef[];
+  completed_steps?: string[];
+  last_entity?: FocusedEntity | null;
+  pending_clarification?: string | null;
+  last_answer_summary?: string | null;
+  last_interrupted_step?: string | null;
+}
+
 export interface AgentRequest {
   goal: string;
   page_map: PageMap;
@@ -142,6 +167,7 @@ export interface AgentRequest {
   max_steps?: number;
   max_retries?: number;
   history?: ActionHistoryItem[];
+  context?: ConversationContext;
   confirmed?: boolean;
   domain?: string;
   intent_override?: IntentType;
@@ -188,6 +214,7 @@ export interface AgentStepResponse {
   final_answer?: FinalAnswer;
   clarification_question?: string;
   retrieved_chunks?: RetrievedChunk[];
+  updated_context?: ConversationContext;
   error?: string;
 }
 
@@ -637,8 +664,125 @@ const AGENT_STEP_RESPONSE_KEYS = new Set([
   "final_answer",
   "clarification_question",
   "retrieved_chunks",
+  "updated_context",
   "error",
 ]);
+const VISITED_PAGE_KEYS = new Set(["url", "title", "origin"]);
+const FOCUSED_ENTITY_KEYS = new Set(["name", "role", "price", "url", "source_url"]);
+const CONVERSATION_CONTEXT_KEYS = new Set([
+  "session_origin",
+  "active_task",
+  "visited_pages",
+  "completed_steps",
+  "last_entity",
+  "pending_clarification",
+  "last_answer_summary",
+  "last_interrupted_step",
+]);
+
+export function isVisitedPageRef(value: unknown): value is VisitedPageRef {
+  if (!isRecord(value) || !hasOnlyKeys(value, VISITED_PAGE_KEYS)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value["url"], MAX_URL_LENGTH) &&
+    isBoundedString(value["title"], MAX_TITLE_LENGTH) &&
+    isNonEmptyString(value["origin"], 255)
+  );
+}
+
+export function isFocusedEntity(value: unknown): value is FocusedEntity {
+  if (!isRecord(value) || !hasOnlyKeys(value, FOCUSED_ENTITY_KEYS)) {
+    return false;
+  }
+  if (
+    !isNonEmptyString(value["name"], MAX_NAME_LENGTH) ||
+    !isBoundedString(value["role"], 40) ||
+    !isNonEmptyString(value["source_url"], MAX_URL_LENGTH)
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "price") &&
+    value["price"] !== null &&
+    !isBoundedString(value["price"], MAX_PRICE_LENGTH)
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "url") &&
+    value["url"] !== null &&
+    !isBoundedString(value["url"], MAX_URL_LENGTH)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isConversationContext(value: unknown): value is ConversationContext {
+  if (!isRecord(value) || !hasOnlyKeys(value, CONVERSATION_CONTEXT_KEYS)) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "session_origin") &&
+    value["session_origin"] !== null &&
+    !isBoundedString(value["session_origin"], 255)
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "active_task") &&
+    value["active_task"] !== null &&
+    !isBoundedString(value["active_task"], 500)
+  ) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(value, "visited_pages")) {
+    const pages = value["visited_pages"];
+    if (!Array.isArray(pages) || pages.length > 10 || !pages.every(isVisitedPageRef)) {
+      return false;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(value, "completed_steps")) {
+    const steps = value["completed_steps"];
+    if (
+      !Array.isArray(steps) ||
+      steps.length > 12 ||
+      !steps.every((s) => isBoundedString(s, 200))
+    ) {
+      return false;
+    }
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "last_entity") &&
+    value["last_entity"] !== null &&
+    !isFocusedEntity(value["last_entity"])
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "pending_clarification") &&
+    value["pending_clarification"] !== null &&
+    !isBoundedString(value["pending_clarification"], 500)
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "last_answer_summary") &&
+    value["last_answer_summary"] !== null &&
+    !isBoundedString(value["last_answer_summary"], 600)
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "last_interrupted_step") &&
+    value["last_interrupted_step"] !== null &&
+    !isBoundedString(value["last_interrupted_step"], 300)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export function isGuideStep(value: unknown): value is GuideStep {
   if (!isRecord(value) || !hasOnlyKeys(value, GUIDE_STEP_KEYS)) {
@@ -815,6 +959,12 @@ export function isAgentStepResponse(value: unknown): value is AgentStepResponse 
   if (Object.prototype.hasOwnProperty.call(value, "retrieved_chunks")) {
     const chunks = value["retrieved_chunks"];
     if (!Array.isArray(chunks) || !chunks.every(isRetrievedChunk)) {
+      return false;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, "updated_context")) {
+    if (!isConversationContext(value["updated_context"])) {
       return false;
     }
   }

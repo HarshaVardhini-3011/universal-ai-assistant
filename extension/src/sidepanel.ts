@@ -7,6 +7,7 @@ import {
   type ActionType,
   type AgentMode,
   type AgentRequest,
+  type ConversationContext,
   type ExecuteActionMessage,
   type FinalAnswer,
   type GetPageMapRequest,
@@ -107,6 +108,8 @@ interface AgentSession {
 let activeAgentSession: AgentSession | null = null;
 let activeAbortController: AbortController | null = null;
 let agentCancelled = false;
+// Per-tab bounded conversation context (isolated across tabs and reset on origin change by backend).
+const sessionContextByTab = new Map<number, ConversationContext>();
 
 function actionFingerprint(step: number, action: ActionRequest): string {
   return `${step}:${JSON.stringify(action)}`;
@@ -481,6 +484,7 @@ async function continueAgentLoop(
       const pageMap = await fetchPageMap(session.tabId);
       renderPageMap(pageMap);
 
+      const priorContext = sessionContextByTab.get(session.tabId);
       const req: AgentRequest = {
         goal: session.goal,
         page_map: pageMap,
@@ -490,6 +494,7 @@ async function continueAgentLoop(
         max_retries: session.maxRetries,
         history: session.history,
         confirmed: false,
+        ...(priorContext !== undefined ? { context: priorContext } : {}),
         ...(session.intentOverride !== undefined
           ? { intent_override: session.intentOverride }
           : {}),
@@ -498,6 +503,9 @@ async function continueAgentLoop(
       const stepRes = await runAgentStepAsync(req, undefined, undefined, {
         signal: activeAbortController.signal,
       });
+      if (stepRes.updated_context !== undefined) {
+        sessionContextByTab.set(session.tabId, stepRes.updated_context);
+      }
       session.intentOverride = stepRes.intent;
 
       if (agentCancelled) {
