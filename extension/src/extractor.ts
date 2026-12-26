@@ -719,6 +719,25 @@ export function extractPageMapWithRefs(
           item.price = price;
         }
       }
+      if (tag === "a") {
+        const href = el.getAttribute("href");
+        if (href !== null && href.trim().length > 0) {
+          try {
+            const baseUrl = normalizeText(doc.location.href, MAX_URL_LENGTH);
+            const pageOrigin = new URL(baseUrl).origin;
+            const targetUrl = new URL(href.trim(), baseUrl);
+            if (
+              (targetUrl.protocol === "http:" || targetUrl.protocol === "https:") &&
+              (new URL(baseUrl).protocol === "http:" || new URL(baseUrl).protocol === "https:") &&
+              targetUrl.origin !== pageOrigin
+            ) {
+              item.is_external = true;
+            }
+          } catch {
+            // Ignore malformed or relative-without-base URLs.
+          }
+        }
+      }
     }
 
     elements.push(item);

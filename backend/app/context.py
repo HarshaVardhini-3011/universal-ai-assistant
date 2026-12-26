@@ -49,6 +49,52 @@ _MORE_INFO_RE = re.compile(
     r"^\s*(?:please\s+)?(?:find|tell\s+me|give\s+me)\s+more\s+(?:info|information|details)\s+about\s+(?:it|that|this)\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
+_CHEAPEST_QUERY_RE = re.compile(
+    r"\b(?:cheapest|lowest\s+price(?:d)?|least\s+expensive)\b",
+    re.IGNORECASE,
+)
+_EXPENSIVE_QUERY_RE = re.compile(
+    r"\b(?:most\s+expensive|highest\s+price(?:d)?|priciest)\b",
+    re.IGNORECASE,
+)
+_NAMED_PRICE_QUERY_RE = re.compile(
+    r"^\s*(?:what\s+(?:is|'s)\s+the\s+price\s+(?:of|for)|how\s+much\s+(?:is|does))\s+(?:the\s+)?(.+?)(?:\s+(?:cost|on\s+this\s+page))?\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+_PRICE_AMOUNT_RE = re.compile(r"([$£€¥₹])\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)")
+
+
+def _parse_price_amount(raw: str | None) -> tuple[str, float] | None:
+    """Parse universal currency symbol and numeric amount from a displayed price string."""
+    if not raw:
+        return None
+    m = _PRICE_AMOUNT_RE.search(raw)
+    if not m:
+        return None
+    symbol = m.group(1)
+    try:
+        amount = float(m.group(2).replace(",", ""))
+    except ValueError:
+        return None
+    return symbol, amount
+
+
+def _collect_live_priced_items(page_map: PageMap) -> list[tuple[str, str, str, float, str]]:
+    """Return deduplicated non-sensitive live priced items: (label, price_str, currency, amount, element_id)."""
+    seen: dict[tuple[str, str], tuple[str, str, str, float, str]] = {}
+    for el in page_map.elements:
+        if el.sensitive or not el.price:
+            continue
+        parsed = _parse_price_amount(el.price)
+        if parsed is None:
+            continue
+        label = (el.context or el.name or el.role).strip()
+        if not label:
+            continue
+        key = (label.lower(), el.price.strip())
+        if key not in seen:
+            seen[key] = (label, el.price.strip(), parsed[0], parsed[1], el.id)
+    return list(seen.values())
 
 
 def origin_of(url: str) -> str:
@@ -410,6 +456,95 @@ def resolve_followup_reference(
             max_steps=max_steps,
             clarification_question=f"'{entity.name}' is not present on the current page. Would you like me to navigate back or search the site?",
         )
+
+    # 7. Live-PageMap extremum price queries ("cheapest", "lowest price", "most expensive", "highest price").
+    want_min = bool(_CHEAPEST_QUERY_RE.search(cleaned))
+    want_max = bool(_EXPENSIVE_QUERY_RE.search(cleaned))
+    if want_min ^ want_max:
+        from backend.app.schemas import FinalAnswer
+
+        priced_items = _collect_live_priced_items(page_map)
+        if priced_items:
+            currencies = {item[2] for item in priced_items}
+            if len(currencies) > 1:
+                return AgentStepResponse(
+                    intent="clarify",
+                    status="clarify",
+                    step=step,
+                    max_steps=max_steps,
+                    clarification_question=(
+                        f"I see prices in multiple currencies ({', '.join(sorted(currencies))}) on this page, "
+                        "so I cannot safely rank them without a conversion rate. Which item should I inspect?"
+                    ),
+                )
+            extreme = min(item[3] for item in priced_items) if want_min else max(item[3] for item in priced_items)
+            matches = [item for item in priced_items if abs(item[3] - extreme) < 1e-9]
+            label_word = "cheapest" if want_min else "most expensive"
+            if len(matches) == 1:
+                m_label, m_price, _, _, m_id = matches[0]
+                return AgentStepResponse(
+                    intent="ask_site",
+                    status="answer",
+                    step=step,
+                    max_steps=max_steps,
+                    final_answer=FinalAnswer(
+                        answer=f"The {label_word} item displayed on this page ({page_map.url}) is '{m_label}' at {m_price} (ref: {m_id}).",
+                        abstained=False,
+                        confidence=1.0,
+                        citations=[],
+                    ),
+                )
+            listed = ", ".join(f"'{m[0]}' ({m[1]}, {m[4]})" for m in matches[:4])
+            return AgentStepResponse(
+                intent="ask_site",
+                status="answer",
+                step=step,
+                max_steps=max_steps,
+                final_answer=FinalAnswer(
+                    answer=f"Multiple items tie for {label_word} on this page ({page_map.url}): {listed}.",
+                    abstained=False,
+                    confidence=1.0,
+                    citations=[],
+                ),
+            )
+
+    # 8. Active-page specific product price query ("What is the price of <X>?").
+    m_price = _NAMED_PRICE_QUERY_RE.match(cleaned)
+    if m_price:
+        from backend.app.schemas import FinalAnswer
+
+        query_name = m_price.group(1).strip().strip("\"'")
+        q_lower = query_name.lower()
+        q_tokens = set(tokenize(query_name))
+        if q_lower not in {"it", "this", "that", "the product", "the item"} and q_tokens:
+            priced_items = _collect_live_priced_items(page_map)
+            exact = [item for item in priced_items if q_lower in item[0].lower()]
+            candidates = exact if exact else [
+                item for item in priced_items if q_tokens.issubset(set(tokenize(item[0])))
+            ]
+            if len(candidates) == 1:
+                c_label, c_price, _, _, c_id = candidates[0]
+                return AgentStepResponse(
+                    intent="ask_site",
+                    status="answer",
+                    step=step,
+                    max_steps=max_steps,
+                    final_answer=FinalAnswer(
+                        answer=f"The displayed price for '{c_label}' on this page ({page_map.url}) is {c_price} (ref: {c_id}).",
+                        abstained=False,
+                        confidence=1.0,
+                        citations=[],
+                    ),
+                )
+            if len(candidates) > 1:
+                listed = ", ".join(f"'{c[0]}' ({c[1]})" for c in candidates[:3])
+                return AgentStepResponse(
+                    intent="clarify",
+                    status="clarify",
+                    step=step,
+                    max_steps=max_steps,
+                    clarification_question=f"Multiple priced items match '{query_name}': {listed}. Which one did you mean?",
+                )
 
     return None
 

@@ -36,6 +36,7 @@ export interface InteractiveElement {
   value?: string | null;
   context?: string | null;
   price?: string | null;
+  is_external?: boolean | null;
   bbox: BoundingBox;
 }
 
@@ -359,6 +360,7 @@ const ELEMENT_KEYS = new Set([
   "value",
   "context",
   "price",
+  "is_external",
   "bbox",
 ]);
 
@@ -407,6 +409,13 @@ export function isInteractiveElement(value: unknown): value is InteractiveElemen
   if (Object.prototype.hasOwnProperty.call(value, "price")) {
     const priceVal = value["price"];
     if (!(priceVal === null || isBoundedString(priceVal, MAX_PRICE_LENGTH))) {
+      return false;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, "is_external")) {
+    const extVal = value["is_external"];
+    if (!(extVal === null || typeof extVal === "boolean")) {
       return false;
     }
   }

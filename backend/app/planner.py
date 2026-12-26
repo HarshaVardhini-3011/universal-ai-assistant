@@ -146,6 +146,10 @@ def needs_confirmation(
             label = element.name or element.id
             return True, f"Confirm submitting via '{label}' ({element.id})?"
 
+        if action.action == "click" and element.is_external is True:
+            label = element.name or element.id
+            return True, f"Confirm opening external link '{label}' ({element.id}) leaving the current site?"
+
         if action.action == "click":
             candidates = [element.name, element.value or "", reason]
             for candidate in candidates:
@@ -299,9 +303,27 @@ def _expand_compound_terms(text: str) -> str:
     return lowered
 
 
+def _light_stem(token: str) -> str:
+    """Minimal universal suffix stripping for Guide Mode hints only (never Act mode)."""
+    if len(token) <= 3:
+        return token
+    for suffix, repl in (
+        ("ies", "y"),
+        ("est", ""),
+        ("ing", ""),
+        ("ed", ""),
+        ("es", ""),
+        ("s", ""),
+    ):
+        if token.endswith(suffix) and len(token) - len(suffix) + len(repl) >= 3:
+            return token[: -len(suffix)] + repl
+    return token
+
+
 def _build_deterministic_guide_steps(goal: str, page_map: PageMap) -> list[GuideStep]:
     """Fallback deterministic guidance using only visible PageMap elements (never executes)."""
     query_tokens = set(tokenize(_expand_compound_terms(goal)))
+    query_stems = {_light_stem(t) for t in query_tokens}
     scored: list[tuple[int, InteractiveElement]] = []
     for el in page_map.elements:
         el_tokens = set(
@@ -311,9 +333,12 @@ def _build_deterministic_guide_steps(goal: str, page_map: PageMap) -> list[Guide
                 )
             )
         )
-        overlap = len(query_tokens & el_tokens)
-        if overlap > 0:
-            scored.append((overlap, el))
+        exact_overlap = len(query_tokens & el_tokens)
+        el_stems = {_light_stem(t) for t in el_tokens}
+        stem_overlap = len(query_stems & el_stems)
+        score = exact_overlap * 2 + max(0, stem_overlap - exact_overlap)
+        if score > 0:
+            scored.append((score, el))
     scored.sort(key=lambda pair: pair[0], reverse=True)
 
     steps: list[GuideStep] = []
@@ -486,6 +511,39 @@ _SELECT_UNQUOTED_RE = re.compile(
     r"^\s*(?:please\s+)?(?:select|choose|pick)\s+(.+?)\s+(?:from|in)\s+(?:the\s+)?(.+?)\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
+_SELECT_IMPLICIT_RE = re.compile(
+    r"""^\s*(?:please\s+)?(?:(?:sort\s+by)|(?:select|choose|pick))\s+["']?([^"']+?)["']?\s*[.!?]*\s*$""",
+    re.IGNORECASE,
+)
+_SORT_OPTION_CUE_RE = re.compile(
+    r"(?:\([^)]+\)|\bsort\b|\bprice\b|\blow\s+to\s+high\b|\bhigh\s+to\s+low\b|\ba\s+to\s+z\b|\bz\s+to\s+a\b|\bnewest\b|\boldest\b|\brelevance\b|\bbest\s+selling\b|\bfeatured\b)",
+    re.IGNORECASE,
+)
+_CURRENCY_LITERAL_RE = re.compile(r"[$£€¥₹]\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?")
+_FACTUAL_CLAIM_RE = re.compile(
+    r"(?:[$£€¥₹]\s*[0-9]|https?://|\b\d+(?:\.\d+)?%|\b(?:price|priced|cost|costs|refund|warranty|shipping|policy|in\s+stock|out\s+of\s+stock|available|hours|discount|fee)\b)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_price_token(raw: str) -> str:
+    return re.sub(r"\s+", "", raw)
+
+
+def _has_unsupported_price_claim(
+    answer_text: str,
+    qualifying_chunks: list[RetrievedChunk],
+    page_map: PageMap,
+) -> bool:
+    """Return True if answer asserts any currency literal missing from evidence."""
+    claimed = [_normalize_price_token(m) for m in _CURRENCY_LITERAL_RE.findall(answer_text)]
+    if not claimed:
+        return False
+    evidence_parts = [c.text for c in qualifying_chunks]
+    evidence_parts.extend(el.price for el in page_map.elements if not el.sensitive and el.price)
+    evidence_parts.extend(h.text for h in page_map.headings)
+    evidence_blob = _normalize_price_token(" ".join(evidence_parts))
+    return any(tok not in evidence_blob for tok in claimed)
 _DIRECT_ID_RE = re.compile(r"^(e[1-9]\d*)$", re.IGNORECASE)
 _TRAILING_ROLE_WORD_RE = re.compile(
     r"\s+(button|btn|link|field|input|box|textbox|dropdown|select|menu|option|control|element)$",
@@ -945,6 +1003,38 @@ def try_deterministic_plan(request: AgentRequest) -> PlannerDecision | None:
             )
         return None
 
+    # 6b. Implicit single-<select> option command (e.g. "Select Price (low to high)", "Sort by newest").
+    m = _SELECT_IMPLICIT_RE.match(goal)
+    if m:
+        option_val = m.group(1).strip()
+        is_sort_verb = bool(re.match(r"^\s*(?:please\s+)?sort\s+by\b", goal, re.IGNORECASE))
+        select_els = [el for el in elements if el.tag.lower() == "select" and not el.sensitive]
+        if option_val and option_val.lower() not in _VAGUE_TARGET_WORDS and select_els:
+            non_select_match = _resolve_element_match(
+                [el for el in elements if el.tag.lower() != "select"],
+                option_val,
+                allowed_roles={"button", "link", "checkbox", "radio", "tab", "menuitem", "switch"},
+            )
+            has_sort_cue = is_sort_verb or bool(_SORT_OPTION_CUE_RE.search(option_val))
+            # Never hijack a clear click target (e.g. "Select Cart" or "Select A Light in the Attic").
+            if non_select_match[2] == "unique" and non_select_match[0] is not None and not is_sort_verb:
+                click_el = non_select_match[0]
+                return _fresh(
+                    ClickAction(action="click", target_id=click_el.id),
+                    f"Click '{click_el.name or click_el.id}'",
+                )
+            if non_select_match[2] == "missing" and has_sort_cue:
+                if len(select_els) == 1:
+                    sel = select_els[0]
+                    return _fresh(
+                        SelectAction(action="select", target_id=sel.id, value=option_val),
+                        f"Select '{option_val}' in dropdown '{sel.name or sel.id}'",
+                    )
+                return _clarify(
+                    f"Multiple dropdowns are visible on this page: {_format_candidate_summary(select_els)}. Which dropdown ID should I select '{option_val}' in?",
+                    "Ambiguous implicit select target",
+                )
+
     # 7. Type into field (quoted or unquoted; never include typed text in reason).
     m = _TYPE_QUOTED_RE.match(goal) or _TYPE_UNQUOTED_RE.match(goal)
     if m:
@@ -1391,8 +1481,22 @@ def _run_agent_step_inner(
     if decision.decision == "answer":
         qualifying = [c for c in retrieved_chunks if c.score >= confidence_threshold]
         answer_text = (decision.answer or "").strip() or ABSTAIN_MESSAGE
-        # Never return an un-cited LLM answer in hybrid_task when retrieval lacks confidence.
-        if intent == "hybrid_task" and not qualifying:
+
+        # P0 Grounding Guard: block unsupported or inconsistent factual claims in BOTH
+        # hybrid_task AND navigate_or_act so the LLM can never fabricate website facts or prices.
+        unsupported_prices = _has_unsupported_price_claim(
+            answer_text,
+            qualifying,
+            request.page_map,
+        )
+        if unsupported_prices or (
+            not qualifying
+            and answer_text != ABSTAIN_MESSAGE
+            and (
+                intent == "hybrid_task"
+                or bool(_FACTUAL_CLAIM_RE.search(answer_text))
+            )
+        ):
             return AgentStepResponse(
                 intent=intent,
                 status="answer",
@@ -1406,6 +1510,7 @@ def _run_agent_step_inner(
                 ),
                 retrieved_chunks=retrieved_chunks,
             )
+
         abstained = answer_text == ABSTAIN_MESSAGE
         citations = _citations_from_chunks(qualifying) if not abstained else []
         confidence = qualifying[0].score if qualifying else 0.0

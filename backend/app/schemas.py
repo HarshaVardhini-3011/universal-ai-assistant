@@ -74,6 +74,7 @@ class InteractiveElement(BaseModel):
     value: str | None = Field(default=None, max_length=200)
     context: str | None = Field(default=None, max_length=120)
     price: str | None = Field(default=None, max_length=32)
+    is_external: bool | None = Field(default=None)
     bbox: BoundingBox
 
     @model_validator(mode="after")

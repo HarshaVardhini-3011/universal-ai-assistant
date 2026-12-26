@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol
@@ -31,23 +32,40 @@ class Embedder(Protocol):
 class SentenceTransformerEmbedder:
     """Lazy wrapper around a local sentence-transformers model (no paid APIs)."""
 
-    def __init__(self, model_name: str = DEFAULT_EMBEDDING_MODEL) -> None:
+    def __init__(self, model_name: str = DEFAULT_EMBEDDING_MODEL, *, query_cache_size: int = 64) -> None:
         self.model_name = model_name
         self._model: Any = None
+        self._query_cache_size = query_cache_size
+        self._query_cache: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
 
     def _get_model(self) -> Any:
-        if self._model is None:
-            from sentence_transformers import SentenceTransformer
+        with self._lock:
+            if self._model is None:
+                from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self.model_name)
-        return self._model
+                self._model = SentenceTransformer(self.model_name)
+            return self._model
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        if len(texts) == 1 and self._query_cache_size > 0:
+            with self._lock:
+                cached = self._query_cache.get(texts[0])
+            if cached is not None:
+                return [list(cached)]
         model = self._get_model()
-        vectors = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
-        return [[float(x) for x in row] for row in vectors]
+        with self._lock:
+            vectors = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+        result = [[float(x) for x in row] for row in vectors]
+        if len(texts) == 1 and self._query_cache_size > 0:
+            with self._lock:
+                if len(self._query_cache) >= self._query_cache_size:
+                    oldest_key = next(iter(self._query_cache))
+                    del self._query_cache[oldest_key]
+                self._query_cache[texts[0]] = list(result[0])
+        return result
 
 
 @lru_cache(maxsize=2)

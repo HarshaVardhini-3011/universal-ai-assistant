@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc && esbuild src/content.ts --bundle --format=iife --target=es2022 --outfile=dist/content.js",
-    "test": "npm run build && node --test tests/api.test.mjs tests/extractor.test.mjs tests/executor.test.mjs tests/agent.test.mjs tests/stage4_1.test.mjs tests/stage4_3.test.mjs tests/stage5_1.test.mjs tests/stage5_2.test.mjs tests/stage6_1.test.mjs tests/stage6_2.test.mjs"
+    "test": "npm run build && node --test tests/api.test.mjs tests/extractor.test.mjs tests/executor.test.mjs tests/agent.test.mjs tests/stage4_1.test.mjs tests/stage4_3.test.mjs tests/stage5_1.test.mjs tests/stage5_2.test.mjs tests/stage6_1.test.mjs tests/stage6_2.test.mjs tests/stage6_3_1.test.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",
