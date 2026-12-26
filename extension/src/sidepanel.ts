@@ -1,14 +1,16 @@
-import { isSafeCitationUrl, sendAgentStep, sendEcho } from "./api.js";
+import { isSafeCitationUrl, runAgentStepAsync, sendEcho } from "./api.js";
 import { validateNavigationUrl } from "./executor.js";
 import {
   type ActionHistoryItem,
   type ActionRequest,
   type ActionResult,
   type ActionType,
+  type AgentMode,
   type AgentRequest,
   type ExecuteActionMessage,
   type FinalAnswer,
   type GetPageMapRequest,
+  type GuideStep,
   type IntentType,
   type NavigateAction,
   type NavigateTarget,
@@ -38,9 +40,12 @@ const rawJsonDetails = requireElement<HTMLDetailsElement>("raw-json-details");
 const rawJsonOutput = requireElement<HTMLPreElement>("raw-json-output");
 
 const agentForm = requireElement<HTMLFormElement>("agent-form");
+const agentModeSelect = requireElement<HTMLSelectElement>("agent-mode-select");
 const agentGoalInput = requireElement<HTMLInputElement>("agent-goal-input");
 const agentRunButton = requireElement<HTMLButtonElement>("agent-run-button");
 const agentStopButton = requireElement<HTMLButtonElement>("agent-stop-button");
+const agentGuideBox = requireElement<HTMLElement>("agent-guide-box");
+const agentGuideList = requireElement<HTMLOListElement>("agent-guide-list");
 const agentConfirmBox = requireElement<HTMLElement>("agent-confirm-box");
 const agentConfirmText = requireElement<HTMLParagraphElement>("agent-confirm-text");
 const agentConfirmYes = requireElement<HTMLButtonElement>("agent-confirm-yes");
@@ -75,18 +80,37 @@ const fieldNavUrl = requireElement<HTMLElement>("field-nav-url");
 const fieldAllowCrossOrigin = requireElement<HTMLElement>("field-allow-cross-origin");
 
 const DEFAULT_MAX_STEPS = 8;
+const DEFAULT_MAX_RETRIES = 1;
+const MAX_CONSECUTIVE_ACTION_FAILURES = 2;
+
+interface PendingConfirmation {
+  action: ActionRequest;
+  reason: string;
+  step: number;
+  fingerprint: string;
+}
 
 interface AgentSession {
   tabId: number;
   goal: string;
+  mode: AgentMode;
   step: number;
   maxSteps: number;
+  maxRetries: number;
+  consecutiveFailures: number;
   history: ActionHistoryItem[];
+  executedFingerprints: Set<string>;
+  pendingConfirmation?: PendingConfirmation;
   intentOverride?: IntentType;
 }
 
 let activeAgentSession: AgentSession | null = null;
+let activeAbortController: AbortController | null = null;
 let agentCancelled = false;
+
+function actionFingerprint(step: number, action: ActionRequest): string {
+  return `${step}:${JSON.stringify(action)}`;
+}
 
 function setError(message: string | null): void {
   if (message === null) {
@@ -113,6 +137,36 @@ function appendTraceLine(text: string): void {
   agentTrace.appendChild(li);
   agentTrace.hidden = false;
   agentTrace.scrollTop = agentTrace.scrollHeight;
+}
+
+function renderGuideSteps(tabId: number, steps: GuideStep[]): void {
+  agentGuideList.replaceChildren();
+  for (const step of steps) {
+    const li = document.createElement("li");
+    li.textContent = step.instruction;
+    if (step.target_id !== undefined) {
+      const targetId = step.target_id;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-inline-highlight";
+      btn.textContent = `Highlight ${targetId}`;
+      btn.addEventListener("click", async () => {
+        try {
+          await runSingleAction(tabId, {
+            action: "highlight",
+            target_id: targetId,
+            duration_ms: 4000,
+          });
+        } catch (err: unknown) {
+          setError(`Could not highlight ${targetId}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      });
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(btn);
+    }
+    agentGuideList.appendChild(li);
+  }
+  agentGuideBox.hidden = false;
 }
 
 function renderFinalAnswer(finalAnswer: FinalAnswer): void {
@@ -378,16 +432,51 @@ async function runSingleAction(tabId: number, request: ActionRequest): Promise<A
 function setAgentBusy(busy: boolean): void {
   agentRunButton.disabled = busy;
   agentGoalInput.disabled = busy;
+  agentModeSelect.disabled = busy;
   agentStopButton.hidden = !busy;
 }
 
-async function continueAgentLoop(session: AgentSession, confirmedNext: boolean): Promise<void> {
+async function continueAgentLoop(
+  session: AgentSession,
+  executeConfirmedPending: boolean,
+): Promise<void> {
   setAgentBusy(true);
   agentConfirmBox.hidden = true;
-
-  let confirmed = confirmedNext;
+  activeAbortController = new AbortController();
 
   try {
+    // Execute the exact pending action the user confirmed (never re-plan or double-execute!).
+    if (executeConfirmedPending && session.pendingConfirmation !== undefined) {
+      const pending = session.pendingConfirmation;
+      delete session.pendingConfirmation;
+      if (session.executedFingerprints.has(pending.fingerprint)) {
+        appendTraceLine(`Skipped duplicate confirmed action at step ${pending.step}.`);
+      } else {
+        session.executedFingerprints.add(pending.fingerprint);
+        appendTraceLine(
+          `Step ${pending.step} [confirmed]: ${pending.action.action} — ${pending.reason}`,
+        );
+        const execResult = await runSingleAction(session.tabId, pending.action);
+        renderActionResult(execResult);
+        session.history.push({
+          step: pending.step,
+          action: pending.action,
+          ok: execResult.ok,
+          ...(execResult.error !== undefined ? { error: execResult.error } : {}),
+        });
+        session.consecutiveFailures = execResult.ok ? 0 : session.consecutiveFailures + 1;
+        session.step = pending.step + 1;
+        if (!execResult.ok) {
+          appendTraceLine(`Confirmed action failed: ${execResult.error ?? "Unknown error"}`);
+          if (session.consecutiveFailures >= MAX_CONSECUTIVE_ACTION_FAILURES) {
+            appendTraceLine("Stopped: reached consecutive failure retry limit.");
+            activeAgentSession = null;
+            return;
+          }
+        }
+      }
+    }
+
     while (session.step <= session.maxSteps && !agentCancelled) {
       const pageMap = await fetchPageMap(session.tabId);
       renderPageMap(pageMap);
@@ -395,22 +484,45 @@ async function continueAgentLoop(session: AgentSession, confirmedNext: boolean):
       const req: AgentRequest = {
         goal: session.goal,
         page_map: pageMap,
+        mode: session.mode,
         step: session.step,
         max_steps: session.maxSteps,
+        max_retries: session.maxRetries,
         history: session.history,
-        confirmed,
+        confirmed: false,
         ...(session.intentOverride !== undefined
           ? { intent_override: session.intentOverride }
           : {}),
       };
-      confirmed = false;
 
-      const stepRes = await sendAgentStep(req);
+      const stepRes = await runAgentStepAsync(req, undefined, undefined, {
+        signal: activeAbortController.signal,
+      });
       session.intentOverride = stepRes.intent;
 
       if (agentCancelled) {
         appendTraceLine("Cancelled by user.");
         break;
+      }
+
+      if (stepRes.status === "guide" && stepRes.guide_steps !== undefined) {
+        appendTraceLine(`Step ${stepRes.step} [guide]: showing ${stepRes.guide_steps.length} guided step(s) (no actions executed).`);
+        renderGuideSteps(session.tabId, stepRes.guide_steps);
+        // Optional non-mutating visual highlight for the first targeted step only.
+        const firstTarget = stepRes.guide_steps.find((s) => s.target_id !== undefined)?.target_id;
+        if (firstTarget !== undefined) {
+          try {
+            await runSingleAction(session.tabId, {
+              action: "highlight",
+              target_id: firstTarget,
+              duration_ms: 4000,
+            });
+          } catch {
+            // Non-fatal: guide text is already displayed safely.
+          }
+        }
+        activeAgentSession = null;
+        return;
       }
 
       if (stepRes.status === "clarify") {
@@ -435,12 +547,20 @@ async function continueAgentLoop(session: AgentSession, confirmedNext: boolean):
       }
 
       if (stepRes.status === "confirm" && stepRes.planned_action !== undefined) {
+        const planned = stepRes.planned_action;
+        session.pendingConfirmation = {
+          action: planned.action,
+          reason: planned.reason,
+          step: stepRes.step,
+          fingerprint: actionFingerprint(stepRes.step, planned.action),
+        };
         appendTraceLine(
-          `Step ${stepRes.step} [${stepRes.intent}]: awaiting confirmation for ${stepRes.planned_action.action.action}.`,
+          `Step ${stepRes.step} [${stepRes.intent}]: awaiting confirmation for ${planned.action.action}.`,
         );
         agentConfirmText.textContent =
-          stepRes.planned_action.confirmation_prompt ??
-          `Confirm action: ${stepRes.planned_action.action.action}?`;
+          planned.confirmation_prompt ?? `Confirm action: ${planned.action.action}?`;
+        agentConfirmYes.disabled = false;
+        agentConfirmNo.disabled = false;
         agentConfirmBox.hidden = false;
         activeAgentSession = session;
         return;
@@ -459,6 +579,13 @@ async function continueAgentLoop(session: AgentSession, confirmedNext: boolean):
 
       if (stepRes.status === "act" && stepRes.planned_action !== undefined) {
         const planned = stepRes.planned_action;
+        const fp = actionFingerprint(stepRes.step, planned.action);
+        if (session.executedFingerprints.has(fp)) {
+          appendTraceLine(`Stopped: prevented duplicate action at step ${stepRes.step}.`);
+          activeAgentSession = null;
+          return;
+        }
+        session.executedFingerprints.add(fp);
         appendTraceLine(
           `Step ${stepRes.step} [${stepRes.intent}]: ${planned.action.action} — ${planned.reason}`,
         );
@@ -472,10 +599,18 @@ async function continueAgentLoop(session: AgentSession, confirmedNext: boolean):
           ...(execResult.error !== undefined ? { error: execResult.error } : {}),
         };
         session.history.push(historyItem);
+        session.consecutiveFailures = execResult.ok ? 0 : session.consecutiveFailures + 1;
         session.step += 1;
 
         if (!execResult.ok) {
           appendTraceLine(`Action failed: ${execResult.error ?? "Unknown error"}`);
+          if (session.consecutiveFailures >= MAX_CONSECUTIVE_ACTION_FAILURES) {
+            appendTraceLine(
+              `Stopped: reached consecutive action failure limit (${MAX_CONSECUTIVE_ACTION_FAILURES}).`,
+            );
+            activeAgentSession = null;
+            return;
+          }
         }
         continue;
       }
@@ -489,10 +624,15 @@ async function continueAgentLoop(session: AgentSession, confirmedNext: boolean):
     }
     activeAgentSession = null;
   } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error);
-    setError(`Agent error: ${detail}`);
+    if (error instanceof DOMException && error.name === "AbortError") {
+      appendTraceLine("Cancelled by user.");
+    } else {
+      const detail = error instanceof Error ? error.message : String(error);
+      setError(`Agent error: ${detail}`);
+    }
     activeAgentSession = null;
   } finally {
+    activeAbortController = null;
     setAgentBusy(false);
   }
 }
@@ -514,6 +654,7 @@ agentForm.addEventListener("submit", async (event: SubmitEvent) => {
   }
 
   agentCancelled = false;
+  agentGuideBox.hidden = true;
   agentAnswerBox.hidden = true;
   agentConfirmBox.hidden = true;
   agentTrace.replaceChildren();
@@ -522,9 +663,13 @@ agentForm.addEventListener("submit", async (event: SubmitEvent) => {
   activeAgentSession = {
     tabId: activeTab.id,
     goal,
+    mode: agentModeSelect.value as AgentMode,
     step: 1,
     maxSteps: DEFAULT_MAX_STEPS,
+    maxRetries: DEFAULT_MAX_RETRIES,
+    consecutiveFailures: 0,
     history: [],
+    executedFingerprints: new Set(),
   };
 
   await continueAgentLoop(activeAgentSession, false);
@@ -532,21 +677,27 @@ agentForm.addEventListener("submit", async (event: SubmitEvent) => {
 
 agentStopButton.addEventListener("click", () => {
   agentCancelled = true;
+  activeAbortController?.abort();
   activeAgentSession = null;
   agentConfirmBox.hidden = true;
   setAgentBusy(false);
 });
 
 agentConfirmYes.addEventListener("click", async () => {
-  if (activeAgentSession === null) {
+  if (activeAgentSession === null || activeAgentSession.pendingConfirmation === undefined) {
     return;
   }
+  agentConfirmYes.disabled = true;
+  agentConfirmNo.disabled = true;
   agentCancelled = false;
   await continueAgentLoop(activeAgentSession, true);
 });
 
 agentConfirmNo.addEventListener("click", () => {
   appendTraceLine("Action cancelled by user.");
+  if (activeAgentSession !== null) {
+    delete activeAgentSession.pendingConfirmation;
+  }
   agentConfirmBox.hidden = true;
   activeAgentSession = null;
   setAgentBusy(false);

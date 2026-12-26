@@ -8,6 +8,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   height: 100%;
@@ -86,6 +90,27 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.agent-guide-box {
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.btn-inline-highlight {
+  padding: 2px 6px;
+  border: 1px solid rgba(245, 158, 11, 0.7);
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.18);
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
 }
 
 .agent-confirm-text {

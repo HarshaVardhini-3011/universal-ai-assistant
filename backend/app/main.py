@@ -1,17 +1,20 @@
-"""FastAPI backend exposing echo, crawl/ask, and bounded local agent endpoints."""
+"""FastAPI backend exposing echo, crawl/ask, sync agent step, and async job endpoints."""
 
 from __future__ import annotations
 
 import anyio
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.crawler import crawl_site
 from backend.app.indexer import index_domain_pages
+from backend.app.jobs import default_job_manager
 from backend.app.ollama_client import OllamaError
 from backend.app.planner import run_agent_step
 from backend.app.retriever import answer_question
 from backend.app.schemas import (
+    AgentJobCreated,
+    AgentJobStatus,
     AgentRequest,
     AgentStepResponse,
     AskRequest,
@@ -25,8 +28,8 @@ from backend.app.schemas import (
 
 app = FastAPI(
     title="Universal AI Assistant API",
-    version="0.4.0",
-    description="Local FastAPI backend with echo, crawler/retrieval, and Ollama agent planner.",
+    version="0.4.3",
+    description="Local FastAPI backend with echo, crawler/retrieval, and persistent idempotent async Ollama agent planner.",
 )
 
 app.add_middleware(
@@ -34,7 +37,7 @@ app.add_middleware(
     allow_origin_regex=r"^chrome-extension://.*$",
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Idempotency-Key"],
 )
 
 
@@ -111,3 +114,40 @@ async def agent_step(payload: AgentRequest) -> AgentStepResponse:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post(
+    "/agent/step/async",
+    status_code=202,
+    response_model=AgentJobCreated,
+)
+def agent_step_async(
+    payload: AgentRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> AgentJobCreated:
+    """Submit a planning step as a persistent, idempotent background job."""
+    try:
+        submitted = default_job_manager.submit_with_meta(
+            lambda: run_agent_step(payload),
+            idempotency_key=idempotency_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return AgentJobCreated(
+        job_id=submitted.job_id,
+        status=submitted.status,
+        reused=submitted.reused,
+    )
+
+
+@app.get(
+    "/agent/jobs/{job_id}",
+    response_model=AgentJobStatus,
+    response_model_exclude_none=True,
+)
+def agent_job_status(job_id: str) -> AgentJobStatus:
+    """Poll the status/result of a background agent planning job."""
+    status = default_job_manager.get(job_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    return status

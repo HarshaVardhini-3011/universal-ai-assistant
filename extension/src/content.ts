@@ -8,11 +8,31 @@ import {
 } from "./extractor.js";
 import {
   type ActionResult,
+  type ActionType,
   type ExecuteActionMessage,
   type GetPageMapRequest,
   type PageMapMessageResponse,
   isActionRequest,
 } from "./types.js";
+
+const VALID_ACTION_TYPES: ReadonlySet<string> = new Set([
+  "highlight",
+  "scroll",
+  "click",
+  "type",
+  "select",
+  "navigate",
+]);
+
+function inferSafeActionType(rawRequest: unknown): ActionType {
+  if (typeof rawRequest === "object" && rawRequest !== null) {
+    const act = (rawRequest as Record<string, unknown>)["action"];
+    if (typeof act === "string" && VALID_ACTION_TYPES.has(act)) {
+      return act as ActionType;
+    }
+  }
+  return "navigate";
+}
 
 function readComputedStyle(el: ElementLike): StyleLike {
   const style = window.getComputedStyle(el as unknown as Element);
@@ -80,7 +100,24 @@ chrome.runtime.onMessage.addListener(
       return false;
     }
 
-    if (isExecuteActionMessage(message)) {
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      (message as Record<string, unknown>)["type"] === "EXECUTE_ACTION"
+    ) {
+      if (!isExecuteActionMessage(message)) {
+        const rawReq = (message as Record<string, unknown>)["request"];
+        activeSnapshot = captureSnapshot();
+        snapshotDirty = false;
+        sendResponse({
+          ok: false,
+          action: inferSafeActionType(rawReq),
+          error: "Invalid or blocked action request (check target ID, URL scheme, or parameters)",
+          page_map: activeSnapshot.pageMap,
+        });
+        return false;
+      }
+
       const result = executeAction(message.request, activeSnapshot, document, {
         getComputedStyle: readComputedStyle,
         onSnapshot: (fresh) => {

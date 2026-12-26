@@ -72,6 +72,8 @@ class InteractiveElement(BaseModel):
     input_type: str | None = Field(default=None, max_length=40)
     sensitive: bool = False
     value: str | None = Field(default=None, max_length=200)
+    context: str | None = Field(default=None, max_length=120)
+    price: str | None = Field(default=None, max_length=32)
     bbox: BoundingBox
 
     @model_validator(mode="after")
@@ -360,8 +362,10 @@ class AskResponse(BaseModel):
     chunks: list[RetrievedChunk] = Field(default_factory=list)
 
 
-IntentType = Literal["ask_site", "navigate_or_act", "hybrid_task", "clarify"]
-AgentStepStatus = Literal["act", "confirm", "answer", "clarify", "stop"]
+IntentType = Literal["ask_site", "guide", "navigate_or_act", "hybrid_task", "clarify"]
+AgentMode = Literal["auto", "answer", "guide", "act"]
+AgentStepStatus = Literal["act", "guide", "confirm", "answer", "clarify", "stop"]
+JobState = Literal["pending", "running", "completed", "failed", "interrupted"]
 
 
 class ActionHistoryItem(BaseModel):
@@ -375,15 +379,27 @@ class ActionHistoryItem(BaseModel):
     error: str | None = Field(default=None, max_length=500)
 
 
+class GuideStep(BaseModel):
+    """Single non-executing user instruction in Guide mode."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_number: int = Field(..., ge=1, le=20)
+    target_id: str | None = Field(default=None, pattern=ELEMENT_ID_PATTERN)
+    instruction: str = Field(..., min_length=1, max_length=400)
+
+
 class AgentRequest(BaseModel):
-    """Request payload for POST /agent/step."""
+    """Request payload for POST /agent/step and POST /agent/step/async."""
 
     model_config = ConfigDict(extra="forbid")
 
     goal: str = Field(..., min_length=1, max_length=2000)
     page_map: PageMap
+    mode: AgentMode = "auto"
     step: int = Field(default=1, ge=1, le=21)
     max_steps: int = Field(default=8, ge=1, le=20)
+    max_retries: int = Field(default=1, ge=0, le=3)
     history: list[ActionHistoryItem] = Field(default_factory=list, max_length=20)
     confirmed: bool = False
     domain: str | None = Field(default=None, max_length=255)
@@ -428,6 +444,7 @@ class AgentStepResponse(BaseModel):
     step: int = Field(..., ge=1, le=20)
     max_steps: int = Field(..., ge=1, le=20)
     planned_action: PlannedAction | None = None
+    guide_steps: list[GuideStep] = Field(default_factory=list)
     final_answer: FinalAnswer | None = None
     clarification_question: str | None = Field(default=None, max_length=500)
     retrieved_chunks: list[RetrievedChunk] = Field(default_factory=list)
@@ -438,29 +455,36 @@ class AgentStepResponse(BaseModel):
         if self.status == "act":
             if self.planned_action is None:
                 raise ValueError("status='act' requires planned_action")
-            if self.final_answer is not None or self.clarification_question is not None:
-                raise ValueError("status='act' must not include final_answer or clarification_question")
+            if self.final_answer is not None or self.clarification_question is not None or self.guide_steps:
+                raise ValueError("status='act' must not include final_answer, clarification_question, or guide_steps")
             if self.error is not None:
                 raise ValueError("status='act' must not include error")
+        elif self.status == "guide":
+            if not self.guide_steps:
+                raise ValueError("status='guide' requires at least one guide_step")
+            if self.planned_action is not None:
+                raise ValueError("status='guide' must NEVER include planned_action")
+            if self.error is not None:
+                raise ValueError("status='guide' must not include error")
         elif self.status == "confirm":
             if self.planned_action is None or not self.planned_action.requires_confirmation:
                 raise ValueError("status='confirm' requires planned_action with requires_confirmation=True")
-            if self.final_answer is not None or self.clarification_question is not None:
-                raise ValueError("status='confirm' must not include final_answer or clarification_question")
+            if self.final_answer is not None or self.clarification_question is not None or self.guide_steps:
+                raise ValueError("status='confirm' must not include final_answer, clarification_question, or guide_steps")
             if self.error is not None:
                 raise ValueError("status='confirm' must not include error")
         elif self.status == "answer":
             if self.final_answer is None:
                 raise ValueError("status='answer' requires final_answer")
-            if self.planned_action is not None or self.clarification_question is not None:
-                raise ValueError("status='answer' must not include planned_action or clarification_question")
+            if self.planned_action is not None or self.clarification_question is not None or self.guide_steps:
+                raise ValueError("status='answer' must not include planned_action, clarification_question, or guide_steps")
             if self.error is not None:
                 raise ValueError("status='answer' must not include error")
         elif self.status == "clarify":
             if self.clarification_question is None or not self.clarification_question.strip():
                 raise ValueError("status='clarify' requires non-empty clarification_question")
-            if self.planned_action is not None or self.final_answer is not None:
-                raise ValueError("status='clarify' must not include planned_action or final_answer")
+            if self.planned_action is not None or self.final_answer is not None or self.guide_steps:
+                raise ValueError("status='clarify' must not include planned_action, final_answer, or guide_steps")
             if self.error is not None:
                 raise ValueError("status='clarify' must not include error")
         elif self.status == "stop":
@@ -469,3 +493,25 @@ class AgentStepResponse(BaseModel):
             if (self.error is None or not self.error.strip()) and self.final_answer is None:
                 raise ValueError("status='stop' requires error or final_answer")
         return self
+
+
+class AgentJobCreated(BaseModel):
+    """Immediate 202 response from POST /agent/step/async."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(..., min_length=1, max_length=64)
+    status: JobState
+    reused: bool = False
+
+
+class AgentJobStatus(BaseModel):
+    """Polling response from GET /agent/jobs/{job_id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(..., min_length=1, max_length=64)
+    status: JobState
+    result: AgentStepResponse | None = None
+    error: str | None = Field(default=None, max_length=500)
+    needs_reconciliation: bool = False

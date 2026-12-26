@@ -34,6 +34,8 @@ export interface InteractiveElement {
   input_type: string | null;
   sensitive: boolean;
   value?: string | null;
+  context?: string | null;
+  price?: string | null;
   bbox: BoundingBox;
 }
 
@@ -114,8 +116,10 @@ export interface ExecuteActionMessage {
   request: ActionRequest;
 }
 
-export type IntentType = "ask_site" | "navigate_or_act" | "hybrid_task" | "clarify";
-export type AgentStepStatus = "act" | "confirm" | "answer" | "clarify" | "stop";
+export type IntentType = "ask_site" | "guide" | "navigate_or_act" | "hybrid_task" | "clarify";
+export type AgentMode = "auto" | "answer" | "guide" | "act";
+export type AgentStepStatus = "act" | "guide" | "confirm" | "answer" | "clarify" | "stop";
+export type JobState = "pending" | "running" | "completed" | "failed" | "interrupted";
 
 export interface ActionHistoryItem {
   step: number;
@@ -124,11 +128,19 @@ export interface ActionHistoryItem {
   error?: string;
 }
 
+export interface GuideStep {
+  step_number: number;
+  target_id?: string;
+  instruction: string;
+}
+
 export interface AgentRequest {
   goal: string;
   page_map: PageMap;
+  mode?: AgentMode;
   step?: number;
   max_steps?: number;
+  max_retries?: number;
   history?: ActionHistoryItem[];
   confirmed?: boolean;
   domain?: string;
@@ -172,10 +184,25 @@ export interface AgentStepResponse {
   step: number;
   max_steps: number;
   planned_action?: PlannedAction;
+  guide_steps?: GuideStep[];
   final_answer?: FinalAnswer;
   clarification_question?: string;
   retrieved_chunks?: RetrievedChunk[];
   error?: string;
+}
+
+export interface AgentJobCreated {
+  job_id: string;
+  status: JobState;
+  reused?: boolean;
+}
+
+export interface AgentJobStatus {
+  job_id: string;
+  status: JobState;
+  result?: AgentStepResponse;
+  error?: string;
+  needs_reconciliation?: boolean;
 }
 
 export type PageMapMessageResponse =
@@ -190,6 +217,8 @@ export const MAX_URL_LENGTH = 2048;
 export const MAX_HEADING_LENGTH = 300;
 export const MAX_NAME_LENGTH = 200;
 export const MAX_VALUE_LENGTH = 200;
+export const MAX_CONTEXT_LENGTH = 120;
+export const MAX_PRICE_LENGTH = 32;
 export const MAX_TYPE_TEXT_LENGTH = 10_000;
 export const MAX_SELECT_VALUE_LENGTH = 500;
 export const MAX_ERROR_LENGTH = 500;
@@ -301,6 +330,8 @@ const ELEMENT_KEYS = new Set([
   "input_type",
   "sensitive",
   "value",
+  "context",
+  "price",
   "bbox",
 ]);
 
@@ -335,6 +366,20 @@ export function isInteractiveElement(value: unknown): value is InteractiveElemen
     }
     const fieldValue = value["value"];
     if (!(fieldValue === null || isBoundedString(fieldValue, MAX_VALUE_LENGTH))) {
+      return false;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, "context")) {
+    const ctxVal = value["context"];
+    if (!(ctxVal === null || isBoundedString(ctxVal, MAX_CONTEXT_LENGTH))) {
+      return false;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, "price")) {
+    const priceVal = value["price"];
+    if (!(priceVal === null || isBoundedString(priceVal, MAX_PRICE_LENGTH))) {
       return false;
     }
   }
@@ -541,17 +586,29 @@ const RESPONSE_ERR_KEYS = new Set(["ok", "error"]);
 
 const INTENT_TYPES: ReadonlySet<string> = new Set([
   "ask_site",
+  "guide",
   "navigate_or_act",
   "hybrid_task",
   "clarify",
 ]);
 const AGENT_STEP_STATUSES: ReadonlySet<string> = new Set([
   "act",
+  "guide",
   "confirm",
   "answer",
   "clarify",
   "stop",
 ]);
+const JOB_STATES: ReadonlySet<string> = new Set([
+  "pending",
+  "running",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+const GUIDE_STEP_KEYS = new Set(["step_number", "target_id", "instruction"]);
+const JOB_CREATED_KEYS = new Set(["job_id", "status", "reused"]);
+const JOB_STATUS_KEYS = new Set(["job_id", "status", "result", "error", "needs_reconciliation"]);
 const CITATION_KEYS = new Set(["id", "url", "title"]);
 const CHUNK_KEYS = new Set([
   "chunk_id",
@@ -576,11 +633,84 @@ const AGENT_STEP_RESPONSE_KEYS = new Set([
   "step",
   "max_steps",
   "planned_action",
+  "guide_steps",
   "final_answer",
   "clarification_question",
   "retrieved_chunks",
   "error",
 ]);
+
+export function isGuideStep(value: unknown): value is GuideStep {
+  if (!isRecord(value) || !hasOnlyKeys(value, GUIDE_STEP_KEYS)) {
+    return false;
+  }
+  const num = value["step_number"];
+  if (
+    typeof num !== "number" ||
+    !Number.isInteger(num) ||
+    num < 1 ||
+    num > 20 ||
+    !isNonEmptyString(value["instruction"], 400)
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "target_id") &&
+    !isElementId(value["target_id"])
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isAgentJobCreated(value: unknown): value is AgentJobCreated {
+  if (!isRecord(value) || !hasOnlyKeys(value, JOB_CREATED_KEYS)) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "reused") &&
+    typeof value["reused"] !== "boolean"
+  ) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value["job_id"], 64) &&
+    typeof value["status"] === "string" &&
+    JOB_STATES.has(value["status"])
+  );
+}
+
+export function isAgentJobStatus(value: unknown): value is AgentJobStatus {
+  if (!isRecord(value) || !hasOnlyKeys(value, JOB_STATUS_KEYS)) {
+    return false;
+  }
+  if (
+    !isNonEmptyString(value["job_id"], 64) ||
+    typeof value["status"] !== "string" ||
+    !JOB_STATES.has(value["status"])
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "result") &&
+    !isAgentStepResponse(value["result"])
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "error") &&
+    !isBoundedString(value["error"], MAX_ERROR_LENGTH)
+  ) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "needs_reconciliation") &&
+    typeof value["needs_reconciliation"] !== "boolean"
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export function isCitation(value: unknown): value is Citation {
   if (!isRecord(value) || !hasOnlyKeys(value, CITATION_KEYS)) {
@@ -689,14 +819,31 @@ export function isAgentStepResponse(value: unknown): value is AgentStepResponse 
     }
   }
 
+  if (Object.prototype.hasOwnProperty.call(value, "guide_steps")) {
+    const steps = value["guide_steps"];
+    if (!Array.isArray(steps) || !steps.every(isGuideStep)) {
+      return false;
+    }
+  }
+
   const hasPlanned = Object.prototype.hasOwnProperty.call(value, "planned_action");
   const hasAnswer = Object.prototype.hasOwnProperty.call(value, "final_answer");
   const hasClarify = Object.prototype.hasOwnProperty.call(value, "clarification_question");
   const hasError = Object.prototype.hasOwnProperty.call(value, "error");
+  const guideSteps = Array.isArray(value["guide_steps"]) ? value["guide_steps"] : [];
 
   switch (status) {
     case "act":
-      return hasPlanned && isPlannedAction(value["planned_action"]) && !hasAnswer && !hasClarify && !hasError;
+      return (
+        hasPlanned &&
+        isPlannedAction(value["planned_action"]) &&
+        !hasAnswer &&
+        !hasClarify &&
+        !hasError &&
+        guideSteps.length === 0
+      );
+    case "guide":
+      return guideSteps.length >= 1 && !hasPlanned && !hasError;
     case "confirm":
       return (
         hasPlanned &&
@@ -704,17 +851,26 @@ export function isAgentStepResponse(value: unknown): value is AgentStepResponse 
         value["planned_action"].requires_confirmation === true &&
         !hasAnswer &&
         !hasClarify &&
-        !hasError
+        !hasError &&
+        guideSteps.length === 0
       );
     case "answer":
-      return hasAnswer && isFinalAnswer(value["final_answer"]) && !hasPlanned && !hasClarify && !hasError;
+      return (
+        hasAnswer &&
+        isFinalAnswer(value["final_answer"]) &&
+        !hasPlanned &&
+        !hasClarify &&
+        !hasError &&
+        guideSteps.length === 0
+      );
     case "clarify":
       return (
         hasClarify &&
         isNonEmptyString(value["clarification_question"], MAX_ERROR_LENGTH) &&
         !hasPlanned &&
         !hasAnswer &&
-        !hasError
+        !hasError &&
+        guideSteps.length === 0
       );
     case "stop":
       if (hasPlanned) {

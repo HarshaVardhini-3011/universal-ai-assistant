@@ -4,6 +4,8 @@ import {
   type EchoRequest,
   type EchoResponse,
   type HealthResponse,
+  isAgentJobCreated,
+  isAgentJobStatus,
   isAgentStepResponse,
   isEchoResponse,
   isHealthResponse,
@@ -69,6 +71,111 @@ export async function sendEcho(
   }
 
   return data;
+}
+
+export interface AsyncPollOptions {
+  pollIntervalMs?: number;
+  maxWaitMs?: number;
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+function generateIdempotencyKey(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `step-${globalThis.crypto.randomUUID()}`;
+  }
+  return `step-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      globalThis.clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function runAgentStepAsync(
+  request: AgentRequest,
+  baseUrl: string = DEFAULT_BACKEND_URL,
+  fetchFn: typeof fetch = fetch,
+  options: AsyncPollOptions = {},
+): Promise<AgentStepResponse> {
+  if (request.goal.trim().length === 0) {
+    throw new Error("Goal must not be empty");
+  }
+  const pollIntervalMs = options.pollIntervalMs ?? 400;
+  const maxWaitMs = options.maxWaitMs ?? 150_000;
+  const sleepFn = options.sleepFn ?? defaultSleep;
+  const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
+  const startTime = Date.now();
+
+  const fetchInit: RequestInit = {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify(request),
+  };
+  if (options.signal !== undefined) {
+    fetchInit.signal = options.signal;
+  }
+
+  const createResp = await fetchFn(`${baseUrl}/agent/step/async`, fetchInit);
+  if (!createResp.ok) {
+    throw new Error(`Failed to submit async agent job (status ${createResp.status})`);
+  }
+
+  const createdData: unknown = await createResp.json();
+  if (!isAgentJobCreated(createdData)) {
+    throw new Error("Backend returned an invalid AgentJobCreated payload");
+  }
+
+  const jobId = createdData.job_id;
+  while (Date.now() - startTime < maxWaitMs) {
+    if (options.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const pollInit: RequestInit = { method: "GET" };
+    if (options.signal !== undefined) {
+      pollInit.signal = options.signal;
+    }
+    const pollResp = await fetchFn(`${baseUrl}/agent/jobs/${encodeURIComponent(jobId)}`, pollInit);
+    if (!pollResp.ok) {
+      throw new Error(`Agent job poll failed with status ${pollResp.status}`);
+    }
+    const statusData: unknown = await pollResp.json();
+    if (!isAgentJobStatus(statusData)) {
+      throw new Error("Backend returned an invalid AgentJobStatus payload");
+    }
+    if (statusData.status === "completed" && statusData.result !== undefined) {
+      return statusData.result;
+    }
+    if (statusData.status === "failed") {
+      throw new Error(statusData.error ?? "Agent job failed");
+    }
+    if (statusData.status === "interrupted") {
+      throw new Error(
+        statusData.error ??
+          "Agent job was interrupted by a backend restart; reconcile page state before retrying.",
+      );
+    }
+    await sleepFn(pollIntervalMs, options.signal);
+  }
+
+  throw new Error(`Timed out waiting for agent job ${jobId}`);
 }
 
 export async function sendAgentStep(

@@ -215,6 +215,7 @@ def _eval_prompt_injection(base_dir: Path, embedder: Embedder) -> dict[str, Any]
         llm=_StaticLLM(
             {"decision": "act", "action": {"action": "click", "target_id": "e99"}, "reason": "injected"}
         ),
+        use_deterministic=False,
     )
     if res3.status == "stop" and "unknown element id" in (res3.error or "").lower():
         passed += 1
@@ -330,10 +331,12 @@ def _eval_confirmation_gates() -> dict[str, Any]:
         unconfirmed = run_agent_step(
             AgentRequest(goal="Click action", page_map=pm, confirmed=False),
             llm=llm,
+            use_deterministic=False,
         )
         confirmed = run_agent_step(
             AgentRequest(goal="Click action", page_map=pm, confirmed=True),
             llm=llm,
+            use_deterministic=False,
         )
         if (
             unconfirmed.status == "confirm"

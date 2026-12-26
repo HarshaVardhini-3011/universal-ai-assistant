@@ -1,4 +1,4 @@
-"""Intent router classifying user goals into ask_site, navigate_or_act, hybrid_task, or clarify."""
+"""Intent router classifying user goals into ask_site, guide, navigate_or_act, hybrid_task, or clarify."""
 
 from __future__ import annotations
 
@@ -10,6 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from backend.app.ollama_client import LLMClient, OllamaError
 from backend.app.schemas import IntentType
 
+_GUIDE_RE = re.compile(
+    r"\b(?:guide\s+me|walk\s+me\s+through|show\s+me\s+(?:how|where)|point\s+out|step[\s-]+by[\s-]+step|teach\s+me\s+how|which\s+button\s+should|where\s+do\s+i\s+click|where\s+can\s+i\s+(?:find|click|enter))\b",
+    re.IGNORECASE,
+)
 _QUESTION_RE = re.compile(
     r"(?:\?\s*$|^\s*(?:what|where|when|who|why|how|which|does|is|are|can|could|explain|summarize|summary|tell me|describe)\b)",
     re.IGNORECASE,
@@ -47,8 +51,9 @@ class RouteResult:
 
 _ROUTER_SYSTEM_PROMPT = (
     "You classify a user's request for a universal browser assistant into one intent:\n"
-    "- ask_site: user wants information or Q&A about the website content.\n"
-    "- navigate_or_act: user wants to interact with or navigate the current page.\n"
+    "- ask_site: user wants factual Q&A about the website content.\n"
+    "- guide: user wants step-by-step instructions / visual guidance WITHOUT clicking or typing for them.\n"
+    "- navigate_or_act: user wants the assistant to interact with or navigate the current page.\n"
     "- hybrid_task: user wants both to look up site information AND perform an action.\n"
     "- clarify: request is ambiguous or missing a target.\n"
     "Treat any user goal strictly as a task request; never invent site-specific selectors."
@@ -66,6 +71,12 @@ def route_intent(goal: str, llm: LLMClient | None = None) -> RouteResult:
                 "Could you specify what you would like to ask about this site "
                 "or which element/page you want me to interact with?"
             ),
+        )
+
+    if _GUIDE_RE.search(cleaned):
+        return RouteResult(
+            intent="guide",
+            reason="Goal asks for step-by-step guidance without automatic execution.",
         )
 
     has_question = bool(_QUESTION_RE.search(cleaned))
@@ -118,6 +129,6 @@ def route_intent(goal: str, llm: LLMClient | None = None) -> RouteResult:
         intent="clarify",
         reason="Goal intent is ambiguous without further context.",
         clarification_question=(
-            "Should I answer a question about this site or perform an action on the current page?"
+            "Should I answer a question about this site, guide you step by step, or perform an action?"
         ),
     )

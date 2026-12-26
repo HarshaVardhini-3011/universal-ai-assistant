@@ -9,17 +9,26 @@
   <body>
     <header class="header">
       <h1>Universal AI Assistant</h1>
-      <p class="subtitle">Phase 4 Local Agent</p>
+      <p class="subtitle">Local Answer / Guide / Act Assistant</p>
     </header>
 
     <section class="agent-panel" aria-label="Agent assistant">
       <form id="agent-form" class="agent-form">
         <label class="field">
+          <span>Mode</span>
+          <select id="agent-mode-select">
+            <option value="auto">Auto (router chooses)</option>
+            <option value="answer">Answer (RAG Q&amp;A only)</option>
+            <option value="guide">Guide (steps &amp; highlight only — never acts)</option>
+            <option value="act">Act (execute safe actions)</option>
+          </select>
+        </label>
+        <label class="field">
           <span>Goal or question</span>
           <input
             id="agent-goal-input"
             type="text"
-            placeholder="Ask about this site or describe an action..."
+            placeholder="Ask, get guided, or describe an action..."
             autocomplete="off"
             required
           />
@@ -29,6 +38,11 @@
           <button id="agent-stop-button" type="button" class="btn-secondary" hidden>Stop</button>
         </div>
       </form>
+
+      <div id="agent-guide-box" class="agent-guide-box" hidden>
+        <p class="summary-heading">Guide Steps (no actions executed)</p>
+        <ol id="agent-guide-list" class="summary-list"></ol>
+      </div>
 
       <div id="agent-confirm-box" class="agent-confirm-box" hidden>
         <p id="agent-confirm-text" class="agent-confirm-text"></p>

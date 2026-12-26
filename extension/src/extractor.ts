@@ -3,10 +3,12 @@ import {
   type Heading,
   type InteractiveElement,
   type PageMap,
+  MAX_CONTEXT_LENGTH,
   MAX_ELEMENTS,
   MAX_HEADING_LENGTH,
   MAX_HEADINGS,
   MAX_NAME_LENGTH,
+  MAX_PRICE_LENGTH,
   MAX_TITLE_LENGTH,
   MAX_URL_LENGTH,
   MAX_VALUE_LENGTH,
@@ -57,6 +59,8 @@ export interface ElementLike {
   checked?: boolean;
   selectedOptions?: ArrayLike<OptionLike>;
   options?: ArrayLike<OptionLike>;
+  querySelector?(selector: string): ElementLike | null;
+  querySelectorAll?(selector: string): ArrayLike<ElementLike>;
   click?(): void;
   focus?(): void;
   scrollIntoView?(arg?: ScrollIntoViewOptions): void;
@@ -284,6 +288,15 @@ function resolveAccessibleName(
   }
 
   const tag = el.tagName.toLowerCase();
+  if (tag === "input") {
+    const inputType = getInputType(el);
+    if (inputType === "submit" || inputType === "button" || inputType === "reset") {
+      const btnValue = normalizeText(el.getAttribute("value") ?? el.value, MAX_NAME_LENGTH);
+      if (btnValue.length > 0) {
+        return btnValue;
+      }
+    }
+  }
   if (tag === "input" || tag === "textarea") {
     const placeholder = normalizeText(el.getAttribute("placeholder"), MAX_NAME_LENGTH);
     if (placeholder.length > 0) {
@@ -473,6 +486,144 @@ export function isElementVisible(
   return toBoundingBox(el.getBoundingClientRect()) !== null;
 }
 
+const CARD_BOUNDARY_TAGS: ReadonlySet<string> = new Set([
+  "article",
+  "li",
+  "tr",
+  "fieldset",
+  "figure",
+  "section",
+]);
+const NAV_LANDMARK_TAGS: ReadonlySet<string> = new Set(["nav", "aside", "header", "footer"]);
+const NAV_LANDMARK_ROLES: ReadonlySet<string> = new Set([
+  "navigation",
+  "menu",
+  "menubar",
+  "tablist",
+]);
+const LIST_CONTAINER_TAGS: ReadonlySet<string> = new Set(["ul", "ol"]);
+const PAGE_ROOT_TAGS: ReadonlySet<string> = new Set(["body", "html", "main"]);
+const PRICE_RE = /(?:[$£€¥₹]\s?\d{1,6}(?:[.,]\d{2})?|\d{1,6}(?:[.,]\d{2})\s?(?:USD|EUR|GBP|INR))/;
+
+function isInsideNavigationLandmark(el: ElementLike): boolean {
+  let node: ElementLike | null = el.parentElement;
+  let depth = 0;
+  while (node !== null && depth < 8) {
+    depth += 1;
+    const tag = node.tagName.toLowerCase();
+    if (PAGE_ROOT_TAGS.has(tag)) {
+      return false;
+    }
+    if (NAV_LANDMARK_TAGS.has(tag)) {
+      return true;
+    }
+    const role = node.getAttribute("role");
+    if (role !== null && NAV_LANDMARK_ROLES.has(role.trim().toLowerCase())) {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+function extractCardContextAndPrice(
+  el: ElementLike,
+  accessibleName: string,
+): { context?: string; price?: string } {
+  // Never inherit unrelated sibling labels inside navigation/sidebar/header/footer landmarks.
+  if (isInsideNavigationLandmark(el)) {
+    return {};
+  }
+
+  const ownLower = accessibleName.toLowerCase();
+  let current: ElementLike | null = el.parentElement;
+  let depth = 0;
+
+  while (current !== null && depth < 5) {
+    depth += 1;
+    const tag = current.tagName.toLowerCase();
+    if (
+      PAGE_ROOT_TAGS.has(tag) ||
+      NAV_LANDMARK_TAGS.has(tag) ||
+      LIST_CONTAINER_TAGS.has(tag)
+    ) {
+      break;
+    }
+    const role = current.getAttribute("role");
+    if (role !== null && NAV_LANDMARK_ROLES.has(role.trim().toLowerCase())) {
+      break;
+    }
+
+    const containerText = normalizeText(current.textContent);
+    if (containerText.length === 0 || containerText.length > 600) {
+      current = current.parentElement;
+      continue;
+    }
+
+    // Require querySelectorAll support (gracefully skipped on minimal node --test mocks).
+    if (typeof current.querySelectorAll !== "function") {
+      current = current.parentElement;
+      continue;
+    }
+
+    const interactiveCount = current.querySelectorAll("button, input:not([type=\"hidden\"]), select, textarea").length;
+    if (interactiveCount > 4) {
+      // Too broad (likely a whole grid/section rather than one product card/row).
+      break;
+    }
+
+    const isSemanticCard = CARD_BOUNDARY_TAGS.has(tag);
+    let candidateTitle = "";
+
+    // 1. Prefer heading/legend inside the card container.
+    const headings = current.querySelectorAll("h1, h2, h3, h4, legend");
+    for (let i = 0; i < headings.length; i += 1) {
+      const node = headings[i];
+      if (!node) continue;
+      const text = normalizeText(node.textContent, MAX_CONTEXT_LENGTH);
+      if (text.length >= 2 && text.toLowerCase() !== ownLower) {
+        candidateTitle = text;
+        break;
+      }
+    }
+
+    // 2. Otherwise use the first descriptive link text inside the card that differs from this element.
+    if (candidateTitle.length === 0) {
+      const links = current.querySelectorAll("a");
+      for (let i = 0; i < links.length; i += 1) {
+        const node = links[i];
+        if (!node || node === el) continue;
+        const text = normalizeText(
+          node.getAttribute("title") ?? node.getAttribute("aria-label") ?? node.textContent,
+          MAX_CONTEXT_LENGTH,
+        );
+        if (text.length >= 2 && text.toLowerCase() !== ownLower && !PRICE_RE.test(text)) {
+          candidateTitle = text;
+          break;
+        }
+      }
+    }
+
+    const priceMatch = PRICE_RE.exec(containerText);
+    const price = priceMatch ? normalizeText(priceMatch[0], MAX_PRICE_LENGTH) : undefined;
+
+    if (candidateTitle.length > 0 || (isSemanticCard && price !== undefined)) {
+      const out: { context?: string; price?: string } = {};
+      if (candidateTitle.length > 0) {
+        out.context = candidateTitle;
+      }
+      if (price !== undefined) {
+        out.price = price;
+      }
+      return out;
+    }
+
+    current = current.parentElement;
+  }
+
+  return {};
+}
+
 export function extractPageMapWithRefs(
   doc: DocumentLike,
   options: ExtractOptions = {},
@@ -550,11 +701,20 @@ export function extractPageMapWithRefs(
       bbox,
     };
 
-    // Never populate `value` on password, OTP, or payment/card fields.
+    // Never populate `value` (or contextual text) on password, OTP, or payment/card fields.
     if (!sensitive) {
       const safeValue = readSafeValue(el, inputType);
       if (safeValue !== undefined) {
         item.value = safeValue;
+      }
+      if (role === "button" || role === "link" || role === "checkbox" || role === "radio") {
+        const { context, price } = extractCardContextAndPrice(el, name);
+        if (context !== undefined) {
+          item.context = context;
+        }
+        if (price !== undefined) {
+          item.price = price;
+        }
       }
     }
 
