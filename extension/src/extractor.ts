@@ -109,11 +109,14 @@ export const HEADING_SELECTOR = "h1, h2, h3";
 
 export const INTERACTIVE_SELECTOR = [
   "a[href]",
+  "a[onclick]",
+  'a[tabindex]:not([tabindex="-1"])',
   "button",
   'input:not([type="hidden"])',
   "select",
   "textarea",
   "summary",
+  "[onclick]",
   '[contenteditable="true"]',
   '[contenteditable=""]',
   ...Array.from(INTERACTIVE_ROLES, (role) => `[role="${role}"]`),

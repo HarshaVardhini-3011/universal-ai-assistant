@@ -496,6 +496,99 @@ _ORDINAL_SUPERLATIVE_RE = re.compile(
 _SEMANTIC_ACTION_SYNONYMS = frozenset({"login", "signin", "signup", "submit", "register", "menu", "cart", "basket"})
 
 
+_FIND_TOPIC_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:find|show(?:\s+me)?|look\s+for|get)\s+(?:help|info|information|docs|documentation|details|pages?|links?|resources?)?\s*(?:about|for|on|with|regarding)\s+(?:the\s+)?(.+?)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _stem_token(tok: str) -> str:
+    """Lightweight universal singularization for matching plurals (e.g. 'libraries' -> 'library')."""
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith("es") and tok[-3] in {"s", "x", "z", "h"}:
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def _stemmed_tokens(text: str) -> set[str]:
+    return {_stem_token(t) for t in tokenize(_expand_compound_terms(text))}
+
+
+def _resolve_semantic_topic_plan(
+    topic: str,
+    elements: list[InteractiveElement],
+) -> PlannerDecision | None:
+    """Ground 'Find help about <topic>' strictly in visible links/buttons using rare-token weighting.
+
+    Never invents targets: returns authoritative 'clarify' when ambiguous or missing.
+    """
+    query_tokens = _stemmed_tokens(topic)
+    # Remove generic filler words if other substantive tokens exist.
+    substantive = query_tokens - {"help", "info", "information", "doc", "page", "site", "link", "resource", "section"}
+    if substantive:
+        query_tokens = substantive
+    if not query_tokens:
+        return None
+
+    nav_elements = [el for el in elements if el.role in {"link", "button"} and el.name.strip()]
+    if not nav_elements:
+        return PlannerDecision(
+            decision="clarify",
+            reason="No matching navigation links for semantic topic",
+            clarification_question=f"I could not find any links or buttons related to '{topic}' on this page.",
+        )
+
+    # Compute inverse-frequency weight across visible element labels so repeated site terms
+    # (e.g. 'Python' on docs.python.org) never drown out distinctive terms (e.g. 'library').
+    n_els = len(nav_elements)
+    el_tok_sets = [_stemmed_tokens(f"{el.name} {el.context or ''}") for el in nav_elements]
+    doc_freq: dict[str, int] = {}
+    for toks in el_tok_sets:
+        for t in toks:
+            doc_freq[t] = doc_freq.get(t, 0) + 1
+
+    import math
+
+    scored: list[tuple[float, int, InteractiveElement]] = []
+    for el, toks in zip(nav_elements, el_tok_sets):
+        hits = query_tokens & toks
+        if not hits:
+            continue
+        weight = sum(math.log(1.0 + n_els / (doc_freq.get(t, 1) + 0.5)) for t in hits)
+        scored.append((round(weight, 4), len(hits), el))
+
+    if not scored:
+        return PlannerDecision(
+            decision="clarify",
+            reason="No page element matched semantic topic tokens",
+            clarification_question=f"I could not find a link or button matching '{topic}' on this page. Please specify a visible link name or element ID.",
+        )
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    top_weight, top_hits, top_el = scored[0]
+
+    # Prefer clarifying if multiple candidates match closely or if query has >1 token and top hit missed one.
+    close = [el for w, _, el in scored if w >= top_weight * 0.85]
+    if len(close) > 1 or top_hits < len(query_tokens):
+        return PlannerDecision(
+            decision="clarify",
+            reason="Multiple or partial semantic matches found; clarification enforced",
+            clarification_question=(
+                f"Several items might match '{topic}': {_format_candidate_summary(close[:3] if len(close) > 1 else [top_el])}. "
+                "Which one would you like me to open?"
+            ),
+        )
+
+    return PlannerDecision(
+        decision="act",
+        action=ClickAction(action="click", target_id=top_el.id),
+        reason=f"Open '{top_el.name}' matching '{topic}'",
+    )
+
+
 def _format_candidate_summary(matches: list[InteractiveElement]) -> str:
     parts: list[str] = []
     for el in matches[:3]:
@@ -841,7 +934,7 @@ def try_deterministic_plan(request: AgentRequest) -> PlannerDecision | None:
             )
         return None
 
-    # 8. Simple search query when there is a unique search box.
+    # 8. Simple search query: deterministic on unique search input; authoritative clarify on 0 or 2+.
     m = _SEARCH_FOR_RE.match(goal)
     if m:
         query = m.group(1).strip()
@@ -853,6 +946,7 @@ def try_deterministic_plan(request: AgentRequest) -> PlannerDecision | None:
                 (el.input_type or "").lower() == "search"
                 or "search" in _normalize_label(el.name)
             )
+            and el.input_type not in {"submit", "button", "reset", "checkbox", "radio"}
         ]
         if len(search_els) == 1 and query:
             el = search_els[0]
@@ -860,7 +954,24 @@ def try_deterministic_plan(request: AgentRequest) -> PlannerDecision | None:
                 TypeAction(action="type", target_id=el.id, text=query),
                 f"Enter search query in '{el.name or el.id}'",
             )
-        return None
+        if len(search_els) > 1:
+            return _clarify(
+                f"Multiple search fields are visible on this page: {_format_candidate_summary(search_els)}. Which element ID should I type '{query}' into?",
+                "Ambiguous search target — multiple search inputs found",
+            )
+        return _clarify(
+            f"I could not find a search input field on this page for '{query}'. Please specify an input element ID.",
+            "No search input field found on current page",
+        )
+
+    # 8b. Semantic topic lookup ('Find help about Python libraries', etc.).
+    m = _FIND_TOPIC_RE.match(goal)
+    if m and request.intent_override != "hybrid_task":
+        topic_decision = _resolve_semantic_topic_plan(m.group(1).strip(), elements)
+        if topic_decision is not None:
+            if topic_decision.decision == "act" and topic_decision.action is not None:
+                return _fresh(topic_decision.action, topic_decision.reason)
+            return topic_decision
 
     # 9. Click / open / press / tap unique element (authoritative clarify on ambiguous or missing target!).
     m = _CLICK_RE.match(goal)
