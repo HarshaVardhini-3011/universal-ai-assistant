@@ -46,6 +46,8 @@ export interface PageMap {
   captured_at: string;
   headings: Heading[];
   elements: InteractiveElement[];
+  page_subject?: string | null;
+  page_price?: string | null;
   truncated: boolean;
 }
 
@@ -429,6 +431,8 @@ const PAGE_MAP_KEYS = new Set([
   "captured_at",
   "headings",
   "elements",
+  "page_subject",
+  "page_price",
   "truncated",
 ]);
 
@@ -457,6 +461,20 @@ export function isPageMap(value: unknown): value is PageMap {
     !elements.every(isInteractiveElement)
   ) {
     return false;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, "page_subject")) {
+    const subjVal = value["page_subject"];
+    if (!(subjVal === null || isBoundedString(subjVal, MAX_CONTEXT_LENGTH))) {
+      return false;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, "page_price")) {
+    const priceVal = value["page_price"];
+    if (!(priceVal === null || isBoundedString(priceVal, MAX_PRICE_LENGTH))) {
+      return false;
+    }
   }
 
   return true;

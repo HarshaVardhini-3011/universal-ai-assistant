@@ -303,9 +303,18 @@ def _expand_compound_terms(text: str) -> str:
     return lowered
 
 
+_GUIDE_ROLE_WORDS = frozenset({
+    "button", "btn", "link", "input", "field", "search", "box", "dropdown",
+    "select", "menu", "checkbox", "radio", "textbox", "tab", "control",
+})
+
+
 def _light_stem(token: str) -> str:
     """Minimal universal suffix stripping for Guide Mode hints only (never Act mode)."""
     if len(token) <= 3:
+        return token
+    # Avoid collapsing distinct lexical words (e.g. 'news' != 'new', 'status' != 'statu').
+    if token.endswith(("ss", "us", "is", "ews")):
         return token
     for suffix, repl in (
         ("ies", "y"),
@@ -324,25 +333,34 @@ def _build_deterministic_guide_steps(goal: str, page_map: PageMap) -> list[Guide
     """Fallback deterministic guidance using only visible PageMap elements (never executes)."""
     query_tokens = set(tokenize(_expand_compound_terms(goal)))
     query_stems = {_light_stem(t) for t in query_tokens}
-    scored: list[tuple[int, InteractiveElement]] = []
-    for el in page_map.elements:
-        el_tokens = set(
-            tokenize(
-                _expand_compound_terms(
-                    f"{el.name} {el.context or ''} {el.role} {el.input_type or ''}"
-                )
-            )
-        )
-        exact_overlap = len(query_tokens & el_tokens)
-        el_stems = {_light_stem(t) for t in el_tokens}
-        stem_overlap = len(query_stems & el_stems)
-        score = exact_overlap * 2 + max(0, stem_overlap - exact_overlap)
+    query_mentions_role = bool(query_tokens & _GUIDE_ROLE_WORDS)
+    scored: list[tuple[int, int, InteractiveElement]] = []
+    for idx_el, el in enumerate(page_map.elements):
+        name_tokens = tokenize(_expand_compound_terms(el.name))
+        name_set = set(name_tokens)
+        name_stems = {_light_stem(t) for t in name_set}
+        ctx_set = set(tokenize(_expand_compound_terms(el.context or "")))
+        ctx_stems = {_light_stem(t) for t in ctx_set}
+
+        name_exact = len(query_tokens & name_set)
+        name_stem = len(query_stems & name_stems) - name_exact
+        ctx_exact = len((query_tokens & ctx_set) - name_set)
+        ctx_stem = len((query_stems & ctx_stems) - name_stems) - ctx_exact
+
+        score = name_exact * 6 + max(0, name_stem) * 4 + ctx_exact * 2 + max(0, ctx_stem)
+        # Short exact/stem name bonus (e.g. nav link 'new' for 'newest stories').
+        if (name_exact > 0 or name_stem > 0) and 1 <= len(name_tokens) <= 2:
+            score += 3
+        # Only score role/input_type when the user explicitly asks for that control type.
+        if query_mentions_role:
+            role_set = set(tokenize(f"{el.role} {el.input_type or ''}"))
+            score += len(query_tokens & role_set)
         if score > 0:
-            scored.append((score, el))
-    scored.sort(key=lambda pair: pair[0], reverse=True)
+            scored.append((score, -idx_el, el))
+    scored.sort(reverse=True)
 
     steps: list[GuideStep] = []
-    for idx, (_, el) in enumerate(scored[:3], start=1):
+    for idx, (_, _, el) in enumerate(scored[:3], start=1):
         label = el.name or el.role
         if el.sensitive:
             steps.append(
@@ -530,6 +548,12 @@ def _normalize_price_token(raw: str) -> str:
     return re.sub(r"\s+", "", raw)
 
 
+_COMPOUND_FIND_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:find|locate|open|click|view|go\s+to)\s+(?:the\s+)?(?:(?:book|product|item|page|article|link|result|doc|documentation)\s+)?([^,]+?)\s*(?:,\s*(?:open|click|view)\s+(?:it|that|this)\s*)?,?\s+(?:and|then)\s+.+$",
+    re.IGNORECASE,
+)
+
+
 def _has_unsupported_price_claim(
     answer_text: str,
     qualifying_chunks: list[RetrievedChunk],
@@ -541,6 +565,8 @@ def _has_unsupported_price_claim(
         return False
     evidence_parts = [c.text for c in qualifying_chunks]
     evidence_parts.extend(el.price for el in page_map.elements if not el.sensitive and el.price)
+    if page_map.page_price:
+        evidence_parts.append(page_map.page_price)
     evidence_parts.extend(h.text for h in page_map.headings)
     evidence_blob = _normalize_price_token(" ".join(evidence_parts))
     return any(tok not in evidence_blob for tok in claimed)
@@ -1141,6 +1167,29 @@ def try_deterministic_plan(request: AgentRequest) -> PlannerDecision | None:
                     "Requested click target not found on current page",
                 )
         return None
+
+    # 10. Compound multi-step request safe step-1 fast-path
+    # (e.g. "Find the book X, open it, and tell me its price.")
+    # Acts only on a unique live match; clarifies on ambiguous matches; leaves missing to P0-guarded fallback.
+    m = _COMPOUND_FIND_OPEN_RE.match(goal)
+    if m:
+        raw_target = m.group(1).strip()
+        if raw_target and raw_target.lower() not in _VAGUE_TARGET_WORDS:
+            el, matches, status = _resolve_element_match(
+                elements,
+                raw_target,
+                allowed_roles={"link", "button", "tab", "menuitem"},
+            )
+            if status == "unique" and el is not None:
+                return _fresh(
+                    ClickAction(action="click", target_id=el.id),
+                    f"Step 1: open '{el.name or el.id}' to inspect requested details",
+                )
+            if status == "ambiguous":
+                return _clarify(
+                    f"Multiple elements match '{raw_target}': {_format_candidate_summary(matches)}. Which element ID should I open first?",
+                    "Ambiguous compound step-1 target",
+                )
 
     return None
 

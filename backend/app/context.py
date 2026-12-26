@@ -171,6 +171,8 @@ def _summarize_current_page(page_map: PageMap) -> str:
         # Deduplicate preserving order.
         unique_priced = list(dict.fromkeys(priced))[:4]
         parts.append("Visible priced items: " + ", ".join(unique_priced) + ".")
+    elif page_map.page_subject and page_map.page_price:
+        parts.append(f"Primary item price: {page_map.page_subject} ({page_map.page_price}).")
 
     return " ".join(parts)[:2000]
 
@@ -253,6 +255,11 @@ def resolve_followup_reference(
 
         live_matches = _find_live_matches_for_entity(entity, page_map.elements)
         live_price = next((el.price for el in live_matches if el.price), None)
+        if not live_price and page_map.page_price and page_map.page_subject:
+            subj_l = page_map.page_subject.lower()
+            ent_l = entity.name.strip().lower()
+            if subj_l in ent_l or ent_l in subj_l:
+                live_price = page_map.page_price
         if live_price:
             return AgentStepResponse(
                 intent="ask_site",
@@ -545,6 +552,23 @@ def resolve_followup_reference(
                     max_steps=max_steps,
                     clarification_question=f"Multiple priced items match '{query_name}': {listed}. Which one did you mean?",
                 )
+            # Check detail-page primary subject + single unambiguous price around <h1>.
+            if page_map.page_subject and page_map.page_price:
+                subj_l = page_map.page_subject.strip().lower()
+                subj_tokens = set(tokenize(page_map.page_subject))
+                if q_lower in subj_l or subj_l in q_lower or (subj_tokens and q_tokens.issubset(subj_tokens)):
+                    return AgentStepResponse(
+                        intent="ask_site",
+                        status="answer",
+                        step=step,
+                        max_steps=max_steps,
+                        final_answer=FinalAnswer(
+                            answer=f"The displayed price for '{page_map.page_subject}' on this page ({page_map.url}) is {page_map.page_price}.",
+                            abstained=False,
+                            confidence=1.0,
+                            citations=[],
+                        ),
+                    )
 
     return None
 

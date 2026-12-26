@@ -507,6 +507,74 @@ const NAV_LANDMARK_ROLES: ReadonlySet<string> = new Set([
 const LIST_CONTAINER_TAGS: ReadonlySet<string> = new Set(["ul", "ol"]);
 const PAGE_ROOT_TAGS: ReadonlySet<string> = new Set(["body", "html", "main"]);
 const PRICE_RE = /(?:[$£€¥₹]\s?\d{1,6}(?:[.,]\d{2})?|\d{1,6}(?:[.,]\d{2})\s?(?:USD|EUR|GBP|INR))/;
+const PRICE_ALL_RE = /(?:[$£€¥₹]\s?\d{1,6}(?:[.,]\d{2})?|\d{1,6}(?:[.,]\d{2})\s?(?:USD|EUR|GBP|INR))/g;
+
+function normalizePriceKey(raw: string): string {
+  return raw.replace(/\s+/g, "").toUpperCase();
+}
+
+/**
+ * Universally extract a single unambiguous price associated with a unique visible <h1>
+ * on a detail page (no site-specific selectors). Returns {} when ambiguous or absent.
+ */
+function extractDetailPagePrice(
+  doc: DocumentLike,
+  getComputedStyleFn: (node: ElementLike) => StyleLike,
+): { page_subject?: string; page_price?: string } {
+  const h1Nodes = doc.querySelectorAll("h1");
+  const visibleH1s: ElementLike[] = [];
+  for (let i = 0; i < h1Nodes.length; i += 1) {
+    const node = h1Nodes[i];
+    if (!node) continue;
+    if (isInsideNavigationLandmark(node)) continue;
+    if (!isElementVisible(node, getComputedStyleFn)) continue;
+    visibleH1s.push(node);
+  }
+  if (visibleH1s.length !== 1) {
+    return {};
+  }
+  const h1 = visibleH1s[0];
+  if (!h1) return {};
+  const subject = normalizeText(h1.textContent, MAX_CONTEXT_LENGTH);
+  if (subject.length < 2) {
+    return {};
+  }
+
+  let current: ElementLike | null = h1.parentElement;
+  let depth = 0;
+  while (current !== null && depth < 3) {
+    depth += 1;
+    const tag = current.tagName.toLowerCase();
+    if (PAGE_ROOT_TAGS.has(tag) || NAV_LANDMARK_TAGS.has(tag) || LIST_CONTAINER_TAGS.has(tag)) {
+      break;
+    }
+    const text = normalizeText(current.textContent);
+    if (text.length === 0 || text.length > 500) {
+      current = current.parentElement;
+      continue;
+    }
+    if (typeof current.querySelectorAll === "function") {
+      const formControls = current.querySelectorAll("button, input:not([type=\"hidden\"]), select, textarea").length;
+      if (formControls > 6) {
+        break;
+      }
+    }
+    const matches = text.match(PRICE_ALL_RE);
+    if (matches !== null && matches.length > 0) {
+      const distinct = new Set(matches.map(normalizePriceKey));
+      if (distinct.size === 1) {
+        return {
+          page_subject: subject,
+          page_price: normalizeText(matches[0], MAX_PRICE_LENGTH),
+        };
+      }
+      // Conflicting prices (promo vs list, or multi-product region) -> do not guess.
+      return {};
+    }
+    current = current.parentElement;
+  }
+  return {};
+}
 
 function isInsideNavigationLandmark(el: ElementLike): boolean {
   let node: ElementLike | null = el.parentElement;
@@ -744,15 +812,22 @@ export function extractPageMapWithRefs(
     refs.set(id, el);
   }
 
+  const detailPrice = extractDetailPagePrice(doc, getComputedStyleFn);
+  const pageMap: PageMap = {
+    url: normalizeText(doc.location.href, MAX_URL_LENGTH) || "about:blank",
+    title: normalizeText(doc.title, MAX_TITLE_LENGTH),
+    captured_at: now(),
+    headings,
+    elements,
+    truncated,
+  };
+  if (detailPrice.page_subject !== undefined && detailPrice.page_price !== undefined) {
+    pageMap.page_subject = detailPrice.page_subject;
+    pageMap.page_price = detailPrice.page_price;
+  }
+
   return {
-    pageMap: {
-      url: normalizeText(doc.location.href, MAX_URL_LENGTH) || "about:blank",
-      title: normalizeText(doc.title, MAX_TITLE_LENGTH),
-      captured_at: now(),
-      headings,
-      elements,
-      truncated,
-    },
+    pageMap,
     refs,
   };
 }

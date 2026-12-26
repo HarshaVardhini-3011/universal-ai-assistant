@@ -94,6 +94,8 @@ class PageMap(BaseModel):
     captured_at: str = Field(..., min_length=1, max_length=64)
     headings: list[Heading] = Field(default_factory=list, max_length=100)
     elements: list[InteractiveElement] = Field(default_factory=list, max_length=300)
+    page_subject: str | None = Field(default=None, max_length=120)
+    page_price: str | None = Field(default=None, max_length=32)
     truncated: bool = False
 
 
